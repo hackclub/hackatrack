@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+.env.local
+*.mmdb
+
+# Local tool state
+.dual-graph/
+.impeccable/
+.claude/settings.local.json
