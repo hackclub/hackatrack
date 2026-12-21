@@ -129,6 +129,7 @@ td.label span{position:relative;z-index:1;padding-left:.375rem}
 .t-red{--bar:var(--red)}.t-orange{--bar:var(--orange)}.t-yellow{--bar:var(--yellow)}.t-green{--bar:var(--green)}.t-cyan{--bar:var(--cyan)}.t-blue{--bar:var(--blue)}.t-purple{--bar:var(--purple)}
 .t-yellow td.label .bar,.t-green td.label .bar,.t-cyan td.label .bar{opacity:.38}
 .scroll{overflow-x:auto}
+.tag{font-size:.78rem;font-weight:700;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:.2rem .6rem;white-space:nowrap}
 table.cohort td,table.cohort th{text-align:center;white-space:nowrap;padding:.2rem;border-bottom:0}
 table.cohort td:first-child,table.cohort th:first-child{text-align:left;padding-left:0}
 table.cohort td span{display:block;padding:.3rem .5rem;border-radius:.6rem;color:var(--ink)}
@@ -169,6 +170,46 @@ svg.chart .d1{fill:var(--s1);stroke:var(--panel);stroke-width:2}
 svg.chart .d2{fill:var(--s2);stroke:var(--panel);stroke-width:2}
 svg.chart .hit{fill:transparent}
 svg.chart .hit:hover{fill:var(--ink);opacity:.06}
+.map{position:relative;margin-bottom:1rem}
+.map svg{display:block;width:100%;height:auto}
+.map{--m0:#eef1f5;--m1:#86b6e6;--m2:#5598d8;--m3:#2f7cc6;--m4:#1f609f;--m5:#123f6e;--city:#ff8c37}
+@media (prefers-color-scheme:dark){.map{--m0:#2e2e37;--m1:#33679a;--m2:#3b80c0;--m3:#559ddf;--m4:#84bbee;--m5:#bcdcf8;--city:#ff9a52}}
+.map use{stroke:var(--panel);stroke-width:.6;stroke-linejoin:round}
+.map .m0{fill:var(--m0)}.map .m1{fill:var(--m1)}.map .m2{fill:var(--m2)}.map .m3{fill:var(--m3)}.map .m4{fill:var(--m4)}.map .m5{fill:var(--m5)}
+.map a:hover use,.map a:focus-visible use{stroke:var(--ink);stroke-width:1.4}
+.map a.city circle{fill:var(--city);stroke:var(--panel);stroke-width:2}
+.map a.city:hover circle,.map a.city:focus-visible circle{stroke:var(--ink)}
+.map a:focus-visible{outline:none}
+.map .tip{position:absolute;z-index:2;pointer-events:none;background:var(--night);color:#e0e6ed;border-radius:.75rem;padding:.45rem .75rem;font-size:.85rem;line-height:1.35;white-space:nowrap;box-shadow:0 8px 20px -10px rgba(0,0,0,.5)}
+.map .tip b{display:block;color:#fff}
+.maplegend{display:flex;align-items:center;gap:.3rem;font-size:.8rem;color:var(--muted);margin-top:.5rem;flex-wrap:wrap}
+.maplegend i{display:inline-block;width:1.4rem;height:.7rem;border-radius:.2rem}
+.maplegend i.m1{background:var(--m1)}.maplegend i.m2{background:var(--m2)}.maplegend i.m3{background:var(--m3)}.maplegend i.m4{background:var(--m4)}.maplegend i.m5{background:var(--m5)}
+.maplegend span:first-child{margin-right:.25rem}.maplegend .dot{margin-left:1rem;display:inline-flex;align-items:center;gap:.35rem}
+.maplegend i.city{width:.7rem;height:.7rem;border-radius:50%;background:var(--city)}
+.geo{max-height:30rem;overflow-y:auto;font-variant-numeric:tabular-nums;margin-bottom:.75rem}
+.geo details{margin:0}
+.georow{display:grid;grid-template-columns:minmax(0,1fr) 6rem 6rem;gap:.5rem;align-items:center;padding:.45rem .5rem;border-bottom:1px solid var(--line);font-size:1rem;color:var(--text)}
+.georow.head{font-weight:700;color:var(--muted);font-size:.8rem;position:sticky;top:0;background:var(--panel);z-index:1}
+.georow .num{text-align:right}
+.georow .place{position:relative;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-left:.375rem}
+.georow .place .bar{position:absolute;inset:1px auto 1px 0;background:var(--bar,var(--green));opacity:.3;border-radius:999px}
+.georow .place a,.georow .place span{position:relative;color:var(--ink)}
+.georow .place span.muted{color:var(--muted)}
+.georow.l2 .place{margin-left:1.5rem}.georow.l3 .place{margin-left:3rem}
+.georow.head{padding-left:1.6rem}
+.georow.l1,.georow.l2,.georow.l3{padding-left:1.6rem}
+summary.georow{cursor:pointer;position:relative;list-style:none}
+summary.georow::-webkit-details-marker{display:none}
+summary.georow::before{content:"";position:absolute;left:.55rem;top:50%;width:.4rem;height:.4rem;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-60%) rotate(-45deg)}
+summary.georow.l2::before{left:2.05rem}
+details[open]>summary.georow::before{transform:translateY(-75%) rotate(45deg)}
+.crumbs{font-size:.95rem;color:var(--muted);margin-bottom:.5rem}
+.stat small{color:var(--muted);font-size:.78rem}
+.scroll{overflow-x:auto}
+.tag{font-size:.78rem;font-weight:700;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:.2rem .6rem;white-space:nowrap}
+.idrow{display:flex;gap:.625rem;align-items:center;flex-wrap:wrap}
+.idrow input{flex:1 1 16rem;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 details{margin-top:.625rem}
 summary{cursor:pointer;font-size:.9rem;color:var(--muted)}
 .legend{display:flex;gap:1rem;font-size:.9rem;color:var(--muted)}
@@ -276,7 +317,7 @@ const Brand: FC = () => (
   </a>
 );
 
-export type NavKey = "projects" | "leaderboard" | "tokens" | "shared" | "admins";
+export type NavKey = "projects" | "leaderboard" | "tokens" | "api" | "shared" | "admins";
 
 export const Layout: FC<{
   title: string;
@@ -311,6 +352,7 @@ export const Layout: FC<{
                 {item("projects", "/", "projects", "Projects")}
                 {item("leaderboard", "/leaderboard", "trophy", "Leaderboard")}
                 {item("tokens", "/tokens", "key", "Tokens & MCP")}
+                {item("api", "/docs/api", "code", "API")}
                 {viewer.isAdmin && item("shared", "/admin/projects", "shared", "Shared projects")}
                 {viewer.role === "superadmin" &&
                   item("admins", "/admin/admins", "shield", "Admins")}
@@ -345,6 +387,10 @@ export const Layout: FC<{
                 <a class="button quiet" href="/leaderboard">
                   <Icon name="trophy" />
                   Leaderboard
+                </a>
+                <a class="button quiet" href="/docs/api">
+                  <Icon name="code" />
+                  API
                 </a>
                 <a class="button" href="/auth/login">
                   Sign in

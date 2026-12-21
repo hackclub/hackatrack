@@ -34,6 +34,7 @@ async function project(events: SeedEvent[] = [], name = "site") {
   const [u] = await sql`select id from users where oauth_sub = 'owner'`;
   const viewer: Viewer = {
     id: u!.id,
+    sub: "owner",
     email: "",
     name: "",
     slackId: null,
@@ -95,6 +96,10 @@ describe("audience totals", () => {
     const { p } = await project();
     expect(await getOverview(sql, p, DEC)).toEqual({ visitors: 0, pageviews: 0, sessions: 0 });
     expect(await getEngagement(sql, p, DEC)).toEqual({
+      avgTimeOnSiteSeconds: null,
+      medianTimeOnSiteSeconds: null,
+      measuredShare: null,
+      estimated: false,
       sessions: 0,
       pagesPerSession: null,
       avgSessionSeconds: null,

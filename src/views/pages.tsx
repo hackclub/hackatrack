@@ -4,8 +4,10 @@ import type { Viewer } from "../auth/viewer.ts";
 import { type Board, LEADERBOARD_DAYS } from "../leaderboard.ts";
 import { type Project, YSWS_NOTICE } from "../projects.ts";
 import type { AdminChange, AdminEntry } from "../roles.ts";
+import type { StripeConnection } from "../stripe/service.ts";
 import { Icon, type IconName, Layout } from "./layout.tsx";
 import { BoardPanel } from "./leaderboard.tsx";
+import { StripeSection } from "./stripe.tsx";
 
 const day = (d: Date) => d.toISOString().slice(0, 10);
 const when = (d: Date) => `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
@@ -179,19 +181,19 @@ export const Landing: FC<{ baseUrl?: string; boards?: Board[]; error?: string }>
     <h2 class="big">How the tracking works</h2>
     <div class="panel steps">
       <Step icon="code" color="yellow" title="You add one script tag">
-        It is under 1 KB and sets no cookies.
+        It is under 1.5 KB and sets no cookies.
       </Step>
       <Step icon="eye" color="orange" title="A visitor opens a page">
         The script sends the page address, the referring page, the browser's timezone and a random
-        ID kept in that browser.
+        ID kept in that browser. When they leave, it sends how long the page was on screen.
       </Step>
       <Step icon="shield" color="red" title="We keep the minimum">
-        The country is worked out from the IP address or timezone, then the address is thrown away.
-        Known bots are dropped.
+        The country, region and city are worked out from the IP address, then the address is thrown
+        away. Known bots are dropped.
       </Step>
       <Step icon="chart" color="blue" title="You read the results">
-        Visitors, pages, referrers, countries, sessions and weekly retention. Export as CSV or ask
-        over MCP.
+        Visitors, pages, referrers, a map of where visitors are, time on site and how long visitors
+        keep coming back. Export as CSV or ask over MCP.
       </Step>
     </div>
     <div class="panel">
@@ -212,7 +214,8 @@ export const Landing: FC<{ baseUrl?: string; boards?: Board[]; error?: string }>
             "The page path, without the query string",
             "The referring site's hostname",
             "UTM campaign tags",
-            "Country and timezone",
+            "Country, region, city and timezone",
+            "How long each page was on screen",
             "Device type, browser and operating system",
             "The random visitor ID",
             "Names and properties of events you send yourself",
@@ -225,12 +228,18 @@ export const Landing: FC<{ baseUrl?: string; boards?: Board[]; error?: string }>
           kind="no"
           items={[
             "IP addresses",
+            "Coordinates, or any location finer than the city",
             "Full user-agent strings",
             "Cookies",
             "Full referrer addresses",
             "Query strings, other than UTM tags",
           ]}
         />
+        <p class="muted small">
+          Reports only name a region or city once it has at least five visitors in the period being
+          looked at. Smaller places are grouped as "Other". The CSV export is the raw events, city
+          included.
+        </p>
       </div>
     </div>
 
@@ -257,8 +266,10 @@ export const LeaderboardPage: FC<{
   viewer: Viewer | null;
   boards: Board[];
   anonymous: boolean;
+  /** Present only for a member with Stripe connected: whether they show their revenue. */
+  revenue?: boolean;
   saved?: boolean;
-}> = ({ viewer, boards, anonymous, saved }) => (
+}> = ({ viewer, boards, anonymous, revenue, saved }) => (
   <Layout title="Leaderboard" viewer={viewer} nav="leaderboard">
     <PageHero
       title="Leaderboard"
@@ -286,6 +297,20 @@ export const LeaderboardPage: FC<{
           Your place and numbers stay on the leaderboard, but your name is replaced with
           "Anonymous". With it off, only your first name is shown.
         </p>
+        {revenue !== undefined && (
+          <>
+            <input type="hidden" name="revenue_offered" value="1" />
+            <label class="check">
+              <input type="checkbox" name="revenue" checked={revenue} />
+              <span>Show my revenue on the leaderboard</span>
+            </label>
+            <p class="muted">
+              Off unless you turn it on. When on, the revenue board shows your net verified revenue
+              over the last {LEADERBOARD_DAYS} days, added up across your projects and rounded to
+              whole US dollars. Nothing else about your payments is shown.
+            </p>
+          </>
+        )}
         <p>
           <button type="submit">Save</button>
         </p>
@@ -472,7 +497,9 @@ export const ProjectSettings: FC<{
   project: Project;
   error?: string;
   saved?: boolean;
-}> = ({ viewer, project, error, saved }) => (
+  /** Absent when verified revenue is not configured. */
+  stripe?: { connection: StripeConnection | null; error?: string; started?: boolean };
+}> = ({ viewer, project, error, saved, stripe }) => (
   <Layout title={`${project.name} settings`} viewer={viewer} nav="projects">
     <PageHero title={`${project.name} settings`}>
       <div class="row">
@@ -519,11 +546,12 @@ export const ProjectSettings: FC<{
         </button>
       </form>
     </div>
+    {stripe && <StripeSection project={project} {...stripe} />}
     <div class="panel">
       <h2>Delete project</h2>
       <p class="muted">
-        This permanently deletes the project and every event it has recorded. Type the project name
-        to confirm.
+        This permanently deletes the project, every event it has recorded, its reported sales, and
+        any Stripe key and verified revenue stored for it. Type the project name to confirm.
       </p>
       <form method="post" action={`/projects/${project.id}/delete`} class="row">
         <input type="text" name="confirm" placeholder={project.name} autocomplete="off" required />
@@ -611,6 +639,36 @@ export const TokensPage: FC<{
             </tbody>
           </table>
         )}
+      </div>
+      <div class="panel" id="api">
+        <h2>Use the API</h2>
+        <p>
+          The <a href="/docs/api">API</a> reads projects by their owner's Hack Club Auth ID. This is
+          yours:
+        </p>
+        <div class="idrow">
+          <input
+            type="text"
+            id="hca-id"
+            value={viewer.sub}
+            readonly
+            aria-label="Your Hack Club Auth ID"
+            onclick="this.select()"
+          />
+          <button
+            type="button"
+            class="quiet"
+            onclick="navigator.clipboard.writeText(document.getElementById('hca-id').value).then(()=>{this.textContent='Copied'})"
+          >
+            Copy
+          </button>
+        </div>
+        <pre>{`curl '${baseUrl}/api/v1/users/${encodeURIComponent(viewer.sub)}/projects' \\
+  -H 'Authorization: Bearer ${shown}'`}</pre>
+        <p class="muted">
+          A YSWS program that asks for your Hack Club Auth ID can read the projects you have shared
+          with the Hack Club team, and nothing else. <a href="/docs/api">Read the API docs</a>.
+        </p>
       </div>
       <div class="panel">
         <h2>Connect an AI tool over MCP</h2>

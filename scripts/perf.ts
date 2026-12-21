@@ -11,6 +11,8 @@ import {
   getBreakdown,
   getCustomEvents,
   getEngagement,
+  getGeography,
+  getLifespan,
   getOverview,
   getRetention,
   getTimeseries,
@@ -53,29 +55,49 @@ for (const [projectId, n] of [
   [noise!.id, Math.floor(total / 3)],
 ] as const) {
   // Visitors are drawn with a skew so some return often and most rarely, as on a real site.
+  // Just over half are page visits, a third the time-on-page reports that follow them, the rest
+  // custom events. A visitor stays in one place, as real visitors mostly do: each country has
+  // five cities in five regions, one visitor in eleven has no city, and one event in fifty comes
+  // from somewhere else.
   await sql`
     insert into events (project_id, ts, type, name, path, referrer_host, utm_source, country,
-                        device, browser, os, visitor_id)
+                        region, city_id, engaged_seconds, device, browser, os, visitor_id)
     select ${projectId},
            now() - random() * ${DAYS} * interval '1 day',
-           case when r < 0.9 then 'pageview' else 'custom' end,
+           case when r < 0.55 then 'pageview' when r < 0.9 then 'engagement' else 'custom' end,
            case when r < 0.9 then null else (array['signup','share','download'])[1 + (i % 3)] end,
            '/page/' || (power(random(), 3) * 50)::int,
-           case when i % 4 = 0 then (array['news.example.org','google.com','github.com','slack.com'])[1 + (i % 7) % 4] end,
-           case when i % 20 = 0 then 'newsletter' end,
-           (array['US','IN','GB','DE','CA','BR','SG',null])[1 + (i % 8)],
+           case when i % 4 = 0 and r < 0.55 then (array['news.example.org','google.com','github.com','slack.com'])[1 + (i % 7) % 4] end,
+           case when i % 20 = 0 and r < 0.55 then 'newsletter' end,
+           (array['US','IN','GB','DE','CA','BR','SG',null])[1 + (p % 8)],
+           case when p % 8 < 7 and p % 11 <> 0
+                then (array['US','IN','GB','DE','CA','BR','SG'])[1 + (p % 8)] || '-R' || ((p / 8) % 5) end,
+           case when p % 8 < 7 and p % 11 <> 0 then 1 + (p % 8) * 5 + (p / 8) % 5 end,
+           case when r >= 0.55 and r < 0.9 then 1 + (random() * 180)::int end,
            (array['Desktop','Mobile','Tablet'])[1 + (i % 3)],
            (array['Chrome','Safari','Firefox','Edge'])[1 + (i % 4)],
            (array['macOS','Windows','iOS','Android','Linux'])[1 + (i % 5)],
-           'v' || (power(random(), 2) * ${Math.floor(n / 15)})::int
-    from (select i, random() as r from generate_series(1, ${n}::int) as i) s`;
+           'v' || vn
+    from (select i, r, vn, case when i % 50 = 0 then vn + 3 else vn end as p
+          from (select i, random() as r, (power(random(), 2) * ${Math.floor(n / 15)})::int as vn
+                from generate_series(1, ${n}::int) as i) g) s`;
 }
+await sql`
+  insert into regions (code, name)
+  select c || '-R' || k, c || ' region ' || k
+  from unnest(array['US','IN','GB','DE','CA','BR','SG']) as c, generate_series(0, 4) as k`;
+await sql`
+  insert into cities (id, name, country, region, lat, lon)
+  select 1 + (ci - 1) * 5 + k, c || ' city ' || k, c, c || '-R' || k, ci * 5, k * 10
+  from unnest(array['US','IN','GB','DE','CA','BR','SG']) with ordinality as t(c, ci),
+       generate_series(0, 4) as k`;
 // As autovacuum does on a live table: without it index-only scans still visit the heap.
 await sql`vacuum analyze events`;
 console.log(`Seeded in ${((performance.now() - seedStart) / 1000).toFixed(1)}s\n`);
 
 const viewer: Viewer = {
   id: user!.id,
+  sub: "perf",
   email: "",
   name: "",
   slackId: null,
@@ -107,6 +129,8 @@ const reports: [string, (r: Range) => Promise<unknown>][] = [
   ["engagement", (r) => getEngagement(sql, project, r)],
   ["retention", (r) => getRetention(sql, project, r)],
   ["custom events", (r) => getCustomEvents(sql, project, r)],
+  ["geography", (r) => getGeography(sql, project, r, 5)],
+  ["lifespan", (r) => getLifespan(sql, project, r)],
   ...DIMENSIONS.map(
     (d) =>
       [`breakdown: ${d}`, (r: Range) => getBreakdown(sql, project, r, d)] as [

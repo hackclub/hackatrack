@@ -14,6 +14,7 @@ import {
   deleteProject,
   listOwnProjects,
   listVisibleProjects,
+  type OwnedProject,
   ProjectError,
   resolveOwnedProject,
   resolveProject,
@@ -21,6 +22,7 @@ import {
   updateProject,
 } from "../projects.ts";
 import { AdminError, addAdmin, listAdminChanges, listAdmins, removeAdmin } from "../roles.ts";
+import { StripeConnectError, SYNC_DAYS } from "../stripe/service.ts";
 import {
   AdminsPage,
   Landing,
@@ -44,7 +46,13 @@ export function webRoutes(deps: Deps) {
   app.get("/", async (c) => {
     const viewer = c.req.header("authorization") ? null : await authenticate(deps, c);
     if (!viewer) {
-      const boards = await buildBoards(sql, await deps.leaderboard.get(), null, 5);
+      const boards = await buildBoards(
+        sql,
+        await deps.leaderboard.get(),
+        null,
+        5,
+        deps.stripe !== null,
+      );
       return c.html(<Landing baseUrl={config.baseUrl} boards={boards} />);
     }
     const projects = await listOwnProjects(sql, viewer);
@@ -77,15 +85,38 @@ export function webRoutes(deps: Deps) {
     return c.html(<SetupPage viewer={c.var.viewer} baseUrl={config.baseUrl} project={project} />);
   });
 
+  type Viewer = Env["Variables"]["viewer"];
+  type SettingsProps = {
+    error?: string;
+    saved?: boolean;
+    stripe?: { error?: string; started?: boolean };
+  };
+  /** The settings page, with the Stripe section when verified revenue is configured. */
+  const settingsPage = async (
+    viewer: Viewer,
+    project: OwnedProject,
+    { stripe, ...props }: SettingsProps = {},
+  ) => (
+    <ProjectSettings
+      viewer={viewer}
+      project={project}
+      stripe={
+        deps.stripe
+          ? { connection: await deps.stripe.connection(project.id), ...stripe }
+          : undefined
+      }
+      {...props}
+    />
+  );
+
   app.get("/projects/:id/settings", session, async (c) => {
     const project = await resolveOwnedProject(sql, c.var.viewer, c.req.param("id"));
     if (!project) return c.html(<NotFound viewer={c.var.viewer} />, 404);
     return c.html(
-      <ProjectSettings
-        viewer={c.var.viewer}
-        project={project}
-        saved={c.req.query("saved") === "1"}
-      />,
+      await settingsPage(c.var.viewer, project, {
+        saved: c.req.query("saved") === "1",
+        stripe: { started: c.req.query("stripe") === "started" },
+      }),
     );
   });
 
@@ -103,10 +134,7 @@ export function webRoutes(deps: Deps) {
       return c.redirect(`/projects/${project.id}/settings?saved=1`);
     } catch (err) {
       if (!(err instanceof ProjectError)) throw err;
-      return c.html(
-        <ProjectSettings viewer={c.var.viewer} project={project} error={err.message} />,
-        400,
-      );
+      return c.html(await settingsPage(c.var.viewer, project, { error: err.message }), 400);
     }
   });
 
@@ -128,8 +156,38 @@ export function webRoutes(deps: Deps) {
       return c.redirect("/");
     } catch (err) {
       if (!(err instanceof ProjectError)) throw err;
+      return c.html(await settingsPage(c.var.viewer, project, { error: err.message }), 400);
+    }
+  });
+
+  // --- stripe -----------------------------------------------------------------
+  // Owner only, like every other change to a project. Absent when not configured.
+
+  app.post("/projects/:id/stripe/:action{connect|disconnect|sync}", session, async (c) => {
+    const stripe = deps.stripe;
+    const project = stripe && (await resolveOwnedProject(sql, c.var.viewer, c.req.param("id")));
+    if (!stripe || !project) return c.html(<NotFound viewer={c.var.viewer} />, 404);
+    const back = `/projects/${project.id}/settings`;
+    const action = c.req.param("action");
+    if (action === "disconnect") {
+      await stripe.disconnect(project);
+      return c.redirect(`${back}#stripe`);
+    }
+    if (action === "sync") {
+      const connection = await stripe.connection(project.id);
+      if (!connection || connection.keyRejected) return c.redirect(`${back}#stripe`);
+      stripe.start(project.id, SYNC_DAYS.manual);
+      return c.redirect(`${back}?stripe=started#stripe`);
+    }
+    try {
+      await stripe.connect(project, c.var.viewer.id, field(await c.req.parseBody(), "key"));
+      return c.redirect(`${back}#stripe`);
+    } catch (err) {
+      if (!(err instanceof StripeConnectError)) throw err;
+      // The key is never echoed back into the page.
+      c.header("cache-control", "no-store");
       return c.html(
-        <ProjectSettings viewer={c.var.viewer} project={project} error={err.message} />,
+        await settingsPage(c.var.viewer, project, { stripe: { error: err.message } }),
         400,
       );
     }

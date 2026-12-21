@@ -5,6 +5,7 @@ import {
   type BoardRow,
   LEADERBOARD_DAYS,
   MIN_SESSIONS_FOR_ENGAGEMENT,
+  REVENUE_FRESH_HOURS,
 } from "../leaderboard.ts";
 import { Icon, type IconName } from "./layout.tsx";
 
@@ -17,10 +18,18 @@ const BOARDS: Record<BoardKey, { title: string; unit: string; icon: IconName; co
     icon: "repeat",
     color: "green",
   },
+  revenue: {
+    title: "Most revenue",
+    unit: "net revenue verified by Stripe, in US dollars",
+    icon: "chart",
+    color: "yellow",
+  },
 };
 
 const format = (key: BoardKey, value: number) =>
-  key === "engagement" ? value.toFixed(1) : value.toLocaleString("en-US");
+  key === "engagement"
+    ? value.toFixed(1)
+    : `${key === "revenue" ? "$" : ""}${value.toLocaleString("en-US")}`;
 
 const Row: FC<{ board: BoardKey; row: BoardRow }> = ({ board, row }) => (
   <li class={row.isYou ? "you" : undefined}>
@@ -57,6 +66,8 @@ export const BoardPanel: FC<{ board: Board }> = ({ board }) => {
         {meta.unit[0]!.toUpperCase() + meta.unit.slice(1)}, last {LEADERBOARD_DAYS} days.
         {board.key === "engagement" &&
           ` At least ${MIN_SESSIONS_FOR_ENGAGEMENT} sessions to qualify.`}
+        {board.key === "revenue" &&
+          ` Members choose to appear here. Sales a project reports itself do not count, and neither does a project Stripe has not been read for in ${REVENUE_FRESH_HOURS} hours.`}
       </p>
     </div>
   );

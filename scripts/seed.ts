@@ -59,6 +59,116 @@ const PLACES = [
   ["KE", "Africa/Nairobi", 3, 1],
   ["PL", "Europe/Warsaw", 1, 1],
 ] as const;
+/** Seeded cities get ids from here up, far above any real GeoNames id, so --clear can find them. */
+const SEED_CITY_BASE = 900_000_000;
+// Per timezone above: [city, region code, region name, latitude, longitude, weight].
+const CITIES: Record<string, [string, string | null, string | null, number, number, number][]> = {
+  "America/New_York": [
+    ["New York", "US-NY", "New York", 40.71, -74.01, 10],
+    ["Boston", "US-MA", "Massachusetts", 42.36, -71.06, 5],
+    ["Washington", "US-DC", "District of Columbia", 38.9, -77.04, 3],
+    ["Atlanta", "US-GA", "Georgia", 33.75, -84.39, 3],
+    ["Burlington", "US-VT", "Vermont", 44.48, -73.21, 2],
+    ["Ithaca", "US-NY", "New York", 42.44, -76.5, 0.4],
+  ],
+  "America/Chicago": [
+    ["Chicago", "US-IL", "Illinois", 41.88, -87.63, 6],
+    ["Austin", "US-TX", "Texas", 30.27, -97.74, 5],
+    ["Minneapolis", "US-MN", "Minnesota", 44.98, -93.27, 2],
+  ],
+  "America/Los_Angeles": [
+    ["San Francisco", "US-CA", "California", 37.77, -122.42, 8],
+    ["Los Angeles", "US-CA", "California", 34.05, -118.24, 6],
+    ["Seattle", "US-WA", "Washington", 47.61, -122.33, 4],
+    ["Davis", "US-CA", "California", 38.54, -121.74, 0.4],
+  ],
+  "Asia/Kolkata": [
+    ["Bengaluru", "IN-KA", "Karnataka", 12.97, 77.59, 8],
+    ["Mumbai", "IN-MH", "Maharashtra", 19.08, 72.88, 6],
+    ["Delhi", "IN-DL", "Delhi", 28.65, 77.23, 6],
+    ["Hyderabad", "IN-TG", "Telangana", 17.38, 78.49, 4],
+    ["Mysuru", "IN-KA", "Karnataka", 12.3, 76.64, 0.4],
+  ],
+  "Europe/London": [
+    ["London", "GB-ENG", "England", 51.51, -0.13, 8],
+    ["Manchester", "GB-ENG", "England", 53.48, -2.24, 3],
+    ["Edinburgh", "GB-SCT", "Scotland", 55.95, -3.19, 2],
+  ],
+  "America/Toronto": [
+    ["Toronto", "CA-ON", "Ontario", 43.65, -79.38, 7],
+    ["Ottawa", "CA-ON", "Ontario", 45.42, -75.7, 2],
+    ["Montreal", "CA-QC", "Quebec", 45.5, -73.57, 3],
+  ],
+  "Europe/Berlin": [
+    ["Berlin", "DE-BE", "Berlin", 52.52, 13.4, 6],
+    ["Munich", "DE-BY", "Bavaria", 48.14, 11.58, 3],
+    ["Hamburg", "DE-HH", "Hamburg", 53.55, 9.99, 2],
+  ],
+  "America/Sao_Paulo": [
+    ["São Paulo", "BR-SP", "São Paulo", -23.55, -46.63, 6],
+    ["Rio de Janeiro", "BR-RJ", "Rio de Janeiro", -22.91, -43.17, 3],
+  ],
+  "Asia/Singapore": [["Singapore", null, null, 1.35, 103.82, 1]],
+  "Australia/Sydney": [
+    ["Sydney", "AU-NSW", "New South Wales", -33.87, 151.21, 5],
+    ["Melbourne", "AU-VIC", "Victoria", -37.81, 144.96, 4],
+  ],
+  "Africa/Lagos": [
+    ["Lagos", "NG-LA", "Lagos", 6.52, 3.38, 6],
+    ["Abuja", "NG-FC", "Federal Capital Territory", 9.06, 7.49, 2],
+  ],
+  "Asia/Manila": [
+    ["Manila", "PH-00", "Metro Manila", 14.6, 120.98, 6],
+    ["Cebu City", "PH-07", "Central Visayas", 10.32, 123.89, 2],
+  ],
+  "Europe/Paris": [
+    ["Paris", "FR-IDF", "Île-de-France", 48.85, 2.35, 6],
+    ["Lyon", "FR-ARA", "Auvergne-Rhône-Alpes", 45.76, 4.84, 2],
+  ],
+  "Europe/Amsterdam": [
+    ["Amsterdam", "NL-NH", "North Holland", 52.37, 4.9, 5],
+    ["Utrecht", "NL-UT", "Utrecht", 52.09, 5.12, 2],
+  ],
+  "Asia/Tokyo": [
+    ["Tokyo", "JP-13", "Tokyo", 35.68, 139.69, 6],
+    ["Osaka", "JP-27", "Osaka", 34.69, 135.5, 2],
+  ],
+  "America/Mexico_City": [
+    ["Mexico City", "MX-CMX", "Mexico City", 19.43, -99.13, 5],
+    ["Guadalajara", "MX-JAL", "Jalisco", 20.67, -103.35, 2],
+  ],
+  "Africa/Nairobi": [["Nairobi", "KE-30", "Nairobi County", -1.29, 36.82, 1]],
+  "Europe/Warsaw": [
+    ["Warsaw", "PL-14", "Mazovia", 52.23, 21.01, 4],
+    ["Kraków", "PL-12", "Lesser Poland", 50.06, 19.94, 2],
+  ],
+};
+/** Share of visitors whose address resolves to a country only. */
+const NO_CITY = 0.1;
+/** Share of visits from a browser that reports how long each page was on screen. */
+const MEASURED = 0.85;
+
+type SeedCity = {
+  id: number;
+  name: string;
+  country: string;
+  region: string | null;
+  lat: number;
+  lon: number;
+};
+const SEED_CITIES = new Map<string, (readonly [SeedCity, number])[]>();
+const SEED_REGIONS = new Map<string, string>();
+{
+  let id = SEED_CITY_BASE;
+  for (const place of PLACES) {
+    const cities = (CITIES[place[1]] ?? []).map(([name, region, regionName, lat, lon, weight]) => {
+      if (region && regionName) SEED_REGIONS.set(region, regionName);
+      return [{ id: id++, name, country: place[0], region, lat, lon }, weight] as const;
+    });
+    SEED_CITIES.set(place[1], cities);
+  }
+}
+
 // [device, browser, os, weight]
 const SETUPS = [
   ["Desktop", "Chrome", "macOS", 20],
@@ -126,7 +236,7 @@ type Shape = {
   /** Days ago of a one-day burst of traffic, such as a launch. */
   spike: number;
 };
-type Row = Record<string, string | Date | null>;
+type Row = Record<string, string | number | Date | null>;
 
 function generate(projectId: string, tag: string, shape: Shape, now: number): Row[] {
   const rows: Row[] = [];
@@ -140,8 +250,10 @@ function generate(projectId: string, tag: string, shape: Shape, now: number): Ro
     if (ts >= now) return signedUp;
     const source = pick(SOURCES.map((s) => [s, s[4]] as const));
     const pages = rand() < shape.bounce ? 1 : 2 + Math.floor(-Math.log(1 - rand()) * 2.2);
+    const measured = rand() < MEASURED;
     for (let p = 0; p < pages && ts < now; p++) {
       const path = p === 0 ? pick(ENTRY_PAGES) : pick(NEXT_PAGES);
+      const dwell = between(8, 170);
       rows.push({
         ...visitor,
         ts: new Date(ts),
@@ -153,7 +265,24 @@ function generate(projectId: string, tag: string, shape: Shape, now: number): Ro
         utm_medium: p === 0 ? source[2] : null,
         utm_campaign: p === 0 ? source[3] : null,
         props: null,
+        engaged_seconds: null,
       });
+      // As the tracker reports it: the time the page was on screen, filed just after the visit.
+      if (measured && ts + 2000 < now) {
+        rows.push({
+          ...visitor,
+          ts: new Date(ts + 2000),
+          type: "engagement",
+          name: null,
+          path,
+          referrer_host: null,
+          utm_source: null,
+          utm_medium: null,
+          utm_campaign: null,
+          props: null,
+          engaged_seconds: Math.max(1, Math.round(dwell * between(0.45, 1))),
+        });
+      }
       const custom = (name: string, props: Record<string, string> | null) =>
         rows.push({
           ...visitor,
@@ -166,6 +295,7 @@ function generate(projectId: string, tag: string, shape: Shape, now: number): Ro
           utm_medium: null,
           utm_campaign: null,
           props: props && JSON.stringify(props),
+          engaged_seconds: null,
         });
       if (path === "/submit" && !signedUp && rand() < 0.35) {
         signedUp = true;
@@ -177,7 +307,7 @@ function generate(projectId: string, tag: string, shape: Shape, now: number): Ro
       } else if (p > 0 && rand() < 0.04) {
         custom("share", { to: rand() < 0.5 ? "slack" : "link" });
       }
-      ts += between(8, 170) * 1000;
+      ts += dwell * 1000;
     }
     return signedUp;
   }
@@ -192,10 +322,14 @@ function generate(projectId: string, tag: string, shape: Shape, now: number): Ro
     for (let v = 0; v < count; v++) {
       const place = pick(PLACES.map((p) => [p, p[3]] as const));
       const setup = pick(SETUPS.map((s) => [s, s[3]] as const));
+      const cities = SEED_CITIES.get(place[1]) ?? [];
+      const city = cities.length > 0 && rand() >= NO_CITY ? pick(cities) : null;
       const visitor: Row = {
         project_id: projectId,
         visitor_id: `seed-${tag}-${(serial++).toString(36)}`,
         country: place[0],
+        region: city?.region ?? null,
+        city_id: city?.id ?? null,
         timezone: place[1],
         device: setup[0],
         browser: setup[1],
@@ -263,6 +397,8 @@ async function clear() {
   const [{ n: b }] = await sql`with d as (delete from events where visitor_id like 'seed-%'
                                returning 1) select count(*)::int as n from d`;
   const users = await sql`delete from users where oauth_sub like 'seed!%' returning id`;
+  // Region names are real ones the live site shares, so they stay.
+  await sql`delete from cities where id >= ${SEED_CITY_BASE}`;
   return { events: (a as number) + (b as number), members: users.length };
 }
 
@@ -278,12 +414,15 @@ async function insert(rows: Row[]) {
     "utm_medium",
     "utm_campaign",
     "country",
+    "region",
+    "city_id",
     "timezone",
     "device",
     "browser",
     "os",
     "visitor_id",
     "props",
+    "engaged_seconds",
   ] as const;
   for (let i = 0; i < rows.length; i += 2000) {
     const batch = rows.slice(i, i + 2000).map((r) => ({ ...r, props: r.props ?? null }));
@@ -303,6 +442,10 @@ if (process.argv.includes("--clear")) {
 const now = Date.now();
 for (let d = 0; d <= DAYS + 31; d += 28)
   await ensureEventPartition(sql, new Date(now - d * DAY_MS));
+
+await sql`insert into regions ${sql([...SEED_REGIONS].map(([code, name]) => ({ code, name })))}
+          on conflict (code) do nothing`;
+await sql`insert into cities ${sql([...SEED_CITIES.values()].flat().map(([c]) => c))}`;
 
 let total = 0;
 const own = await sql`

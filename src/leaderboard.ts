@@ -1,28 +1,38 @@
 import type { Sql } from "./db.ts";
-import { SESSION_GAP_MINUTES } from "./reports.ts";
+import { countable, SESSION_GAP_MINUTES } from "./reports.ts";
+import { toUsdCents } from "./revenue.ts";
 
 export const LEADERBOARD_DAYS = 30;
 /** Accounts with fewer sessions than this are left off the engagement board. */
 export const MIN_SESSIONS_FOR_ENGAGEMENT = 20;
+/** A project counts toward the revenue board only if Stripe was read this recently. */
+export const REVENUE_FRESH_HOURS = 24;
 const DAY_MS = 86_400_000;
 
 /** One account's totals across every project it owns. Never leaves the server as is. */
-export type Totals = { userId: string; pageviews: number; visitors: number; sessions: number };
+export type Totals = {
+  userId: string;
+  pageviews: number;
+  visitors: number;
+  sessions: number;
+  /** Net verified revenue in US cents. Zero unless the account has opted in to showing it. */
+  revenueUsd: number;
+};
 
 /**
  * Totals per account for the last 30 days. Visitors are counted per project and
  * added up, because a visitor ID only means something within one site.
  */
-export function computeTotals(sql: Sql, now = new Date()): Promise<Totals[]> {
+export async function computeTotals(sql: Sql, now = new Date()): Promise<Totals[]> {
   const from = new Date(now.getTime() - LEADERBOARD_DAYS * DAY_MS);
-  return sql<Totals[]>`
+  const traffic = await sql<Omit<Totals, "revenueUsd">[]>`
     with e as (
       select project_id, visitor_id, type,
              case when ts - lag(ts) over (partition by project_id, visitor_id order by ts)
                        <= ${`${SESSION_GAP_MINUTES} minutes`}::interval
                   then 0 else 1 end as new_session
       from events
-      where ts >= ${from} and ts < ${now}
+      where ts >= ${from} and ts < ${now} and ${countable(sql)}
     ),
     per_project as (
       select project_id,
@@ -37,6 +47,39 @@ export function computeTotals(sql: Sql, now = new Date()): Promise<Totals[]> {
            sum(pp.sessions)::int as sessions
     from per_project pp join projects p on p.id = pp.project_id
     group by 1`;
+
+  // Verified revenue only: reported sales are never read here. An account is included
+  // only if it opted in, and a project only while its figures are fresh, so deleting
+  // the key at Stripe cannot freeze a figure on the board.
+  const fresh = new Date(now.getTime() - REVENUE_FRESH_HOURS * 3_600_000);
+  const revenue = await sql<{ userId: string; currency: string; net: number }[]>`
+    select p.owner_id as "userId", sp.currency,
+           sum((sp.amount - least(sp.amount_refunded, sp.amount)
+                - least(sp.amount_disputed, sp.amount - least(sp.amount_refunded, sp.amount)))
+               * sp.usd_rate)::float8 as net
+    from stripe_payments sp
+    join stripe_connections c on c.project_id = sp.project_id
+    join projects p on p.id = sp.project_id
+    join users u on u.id = p.owner_id
+    where sp.created_at >= ${from} and sp.created_at < ${now}
+      and sp.usd_rate is not null
+      and u.leaderboard_revenue
+      and c.last_synced_at >= ${fresh}
+    group by 1, 2`;
+
+  const byUser = new Map<string, Totals>(traffic.map((t) => [t.userId, { ...t, revenueUsd: 0 }]));
+  for (const r of revenue) {
+    const totals = byUser.get(r.userId) ?? {
+      userId: r.userId,
+      pageviews: 0,
+      visitors: 0,
+      sessions: 0,
+      revenueUsd: 0,
+    };
+    totals.revenueUsd += toUsdCents(r.net, r.currency);
+    byUser.set(r.userId, totals);
+  }
+  return [...byUser.values()];
 }
 
 /**
@@ -66,6 +109,11 @@ export class LeaderboardCache {
     return this.pending;
   }
 
+  /** Forgets the kept result, so a changed setting shows on the next load. */
+  clear(): void {
+    this.value = null;
+  }
+
   async get(): Promise<Totals[]> {
     if (this.value && Date.now() - this.at < this.ttlMs) return this.value;
     const fresh = this.refresh();
@@ -77,7 +125,7 @@ export class LeaderboardCache {
   }
 }
 
-export type BoardKey = "pageviews" | "visitors" | "engagement";
+export type BoardKey = "pageviews" | "visitors" | "engagement" | "revenue";
 
 export type BoardRow = {
   rank: number;
@@ -102,6 +150,8 @@ const METRICS: Record<BoardKey, (t: Totals) => number | null> = {
     t.sessions >= MIN_SESSIONS_FOR_ENGAGEMENT
       ? Math.round((t.pageviews / t.sessions) * 10) / 10
       : null,
+  // Whole US dollars. Nothing else about the money is published.
+  revenue: (t) => (Math.round(t.revenueUsd / 100) > 0 ? Math.round(t.revenueUsd / 100) : null),
 };
 
 /** Only a first name is ever published: the account name is a person's full name. */
@@ -118,8 +168,11 @@ export async function buildBoards(
   totals: Totals[],
   viewerId: string | null,
   limit = 10,
+  /** False leaves the revenue board out, as when verified revenue is not configured. */
+  withRevenue = true,
 ): Promise<Board[]> {
-  const ranked = (Object.keys(METRICS) as BoardKey[]).map((key) => {
+  const keys = (Object.keys(METRICS) as BoardKey[]).filter((k) => withRevenue || k !== "revenue");
+  const ranked = keys.map((key) => {
     const entries = totals
       .map((t) => ({ userId: t.userId, value: METRICS[key](t) }))
       .filter((e): e is { userId: string; value: number } => e.value !== null)
@@ -167,4 +220,22 @@ export async function isAnonymous(sql: Sql, userId: string): Promise<boolean> {
 
 export async function setAnonymous(sql: Sql, userId: string, anonymous: boolean): Promise<void> {
   await sql`update users set leaderboard_anonymous = ${anonymous} where id = ${userId}`;
+}
+
+export async function showsRevenue(sql: Sql, userId: string): Promise<boolean> {
+  const [row] = await sql<{ shown: boolean }[]>`
+    select leaderboard_revenue as shown from users where id = ${userId}`;
+  return row?.shown ?? false;
+}
+
+export async function setShowsRevenue(sql: Sql, userId: string, shown: boolean): Promise<void> {
+  await sql`update users set leaderboard_revenue = ${shown} where id = ${userId}`;
+}
+
+/** Whether the account owns a project with Stripe connected, and so has revenue to show. */
+export async function hasConnectedProject(sql: Sql, userId: string): Promise<boolean> {
+  const [row] = await sql`
+    select 1 from stripe_connections c join projects p on p.id = c.project_id
+    where p.owner_id = ${userId} limit 1`;
+  return !!row;
 }

@@ -85,15 +85,49 @@ describe("CSV export", () => {
       utm_medium: "",
       utm_campaign: "",
       country: "US",
+      region: "",
+      city: "",
       timezone: "",
       device: "Desktop",
       browser: "Chrome",
       os: "macOS",
       visitor_id: "v1",
       props: "",
+      engaged_seconds: "",
     });
     expect(record(rows[1]!)).toMatchObject({ type: "custom", name: "signup", visitor_id: "v2" });
     expect(JSON.parse(record(rows[1]!).props!)).toEqual({ plan: "free" });
+  });
+
+  it("includes region, city and the visible seconds of engagement events", async () => {
+    const t = await setup();
+    await sql`insert into cities (id, name, country, region, lat, lon)
+              values (2950159, 'Berlin', 'DE', 'DE-BE', 52.52, 13.4)`;
+    const berlin = { country: "DE", region: "DE-BE", cityId: 2950159 };
+    await seedEvents(sql, t.id, [
+      { ts: "2026-12-02T10:00:00Z", visitor: "v1", path: "/pricing", ...berlin },
+      { ts: "2026-12-02T10:00:02Z", visitor: "v1", type: "engagement", seconds: 45, ...berlin },
+    ]);
+    const res = await t.owner.get(`/projects/${t.id}/export.csv?from=2026-12-01&to=2026-12-03`);
+    const [header, ...rows] = parseCsv(await res.text());
+    expect(header).toEqual([...CSV_COLUMNS]);
+    expect(header).toEqual(expect.arrayContaining(["region", "city", "engaged_seconds"]));
+    const record = (r: string[]) => Object.fromEntries(header!.map((h, i) => [h, r[i]]));
+    expect(record(rows[0]!)).toMatchObject({
+      type: "pageview",
+      country: "DE",
+      region: "DE-BE",
+      city: "Berlin",
+      engaged_seconds: "",
+    });
+    expect(record(rows[1]!)).toMatchObject({
+      type: "engagement",
+      visitor_id: "v1",
+      city: "Berlin",
+      engaged_seconds: "45",
+    });
+    // No coordinates and no city ID leave with the export.
+    expect(JSON.stringify(rows)).not.toMatch(/52\.52|2950159/);
   });
 
   it("returns only the header row for an empty range", async () => {

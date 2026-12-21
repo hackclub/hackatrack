@@ -15,6 +15,8 @@ export type Project = {
   createdAt: Date;
   ownerName: string;
   ownerEmail: string;
+  /** The owner's Hack Club Auth ID. */
+  ownerSub: string;
 };
 
 declare const visibleBrand: unique symbol;
@@ -35,7 +37,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const columns = (sql: Sql) => sql`
   p.id, p.owner_id as "ownerId", p.name, p.shared, p.write_key as "writeKey",
   p.allowed_origins as "allowedOrigins", p.created_at as "createdAt",
-  u.name as "ownerName", u.email as "ownerEmail"`;
+  u.name as "ownerName", u.email as "ownerEmail", u.oauth_sub as "ownerSub"`;
 
 /**
  * The single visibility rule: the owner, or an admin when the project is shared.
@@ -79,6 +81,23 @@ export function listVisibleProjects(sql: Sql, viewer: Viewer): Promise<VisiblePr
     select ${columns(sql)} from projects p join users u on u.id = p.owner_id
     where p.owner_id = ${viewer.id} or (${viewer.isAdmin} and p.shared)
     order by (p.owner_id = ${viewer.id}) desc, p.name, p.created_at`;
+}
+
+/**
+ * One user's projects, as far as the viewer may see them: all of them for that user
+ * themselves, the shared ones for an admin, none for anyone else. `ownerSub` only narrows
+ * the list. Who the viewer is comes from their credential, never from here.
+ */
+export function listProjectsOf(
+  sql: Sql,
+  viewer: Viewer,
+  ownerSub: string,
+): Promise<VisibleProject[]> {
+  return sql<VisibleProject[]>`
+    select ${columns(sql)} from projects p join users u on u.id = p.owner_id
+    where u.oauth_sub = ${ownerSub}
+      and (p.owner_id = ${viewer.id} or (${viewer.isAdmin} and p.shared))
+    order by p.name, p.created_at`;
 }
 
 export function validateName(input: string): string {

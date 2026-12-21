@@ -50,5 +50,6 @@ New apps start as "community untrusted". The provider's docs indicate community 
 - [ ] `name` arrives under the `profile` scope. The provider's docs also mention a separate `name` scope that its code does not define; if `name` is missing, that is the first thing to try.
 - [ ] The token endpoint accepts the PKCE `code_verifier`.
 - [ ] What `slack_id` looks like for an account with no linked Slack (absent, null, or empty). The service treats all three as "no Slack ID".
+- [ ] Whether `sub` is the same for one account across different registered OAuth clients. Sign the same account in through two clients and compare. The API addresses users by `sub` (see [api.md](api.md)), so a YSWS site can only use its own sign-in's `sub` if this holds. From source the format (`ident!...`) looks like one public ID per identity rather than a per-client value, but that has not been checked against two live clients. If it differs per client, the API needs another identifier (the fallback is the Slack ID) before programs are told about it.
 
 If `slack_id` or `email` cannot be obtained, stop: admin designation depends on `slack_id` and accounts require `email`.
