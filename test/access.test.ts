@@ -26,6 +26,7 @@ async function viewerFor(sub: string): Promise<Viewer> {
   const role = await roleFor(sql, testConfig, u!.slack_id);
   return {
     id: u!.id,
+    sub,
     email: u!.email,
     name: u!.name,
     slackId: u!.slack_id,

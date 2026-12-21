@@ -7,6 +7,8 @@ import {
   getBreakdown,
   getCustomEvents,
   getEngagement,
+  getGeography,
+  getLifespan,
   getOverview,
   getRetention,
   getTimeseries,
@@ -73,6 +75,7 @@ async function world() {
   const [u] = await sql`select id from users where oauth_sub = 'owner'`;
   const viewer: Viewer = {
     id: u!.id,
+    sub: "owner",
     email: "",
     name: "",
     slackId: null,
@@ -93,8 +96,11 @@ describe("MCP endpoint", () => {
       "get_breakdown",
       "get_custom_events",
       "get_engagement",
+      "get_geography",
+      "get_lifespan",
       "get_overview",
       "get_retention",
+      "get_revenue",
       "get_timeseries",
       "list_projects",
     ]);
@@ -252,5 +258,144 @@ describe("MCP tools", () => {
       from: "last week",
     });
     expect(malformed.text).toContain("YYYY-MM-DD");
+  });
+});
+
+describe("MCP geography, lifespan and places", () => {
+  const BERLIN_ID = 2950159;
+  const POTSDAM_ID = 2852458;
+
+  async function placed() {
+    const w = await world();
+    await sql`insert into regions (code, name) values ('DE-BE', 'Berlin'), ('DE-BB', 'Brandenburg')`;
+    await sql`insert into cities ${sql([
+      { id: BERLIN_ID, name: "Berlin", country: "DE", region: "DE-BE", lat: 52.52, lon: 13.4 },
+      { id: POTSDAM_ID, name: "Potsdam", country: "DE", region: "DE-BB", lat: 52.4, lon: 13.07 },
+    ])}`;
+    const from = (n: number, prefix: string, region: string, cityId: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        ts: `2026-12-04T10:0${i}:00Z`,
+        visitor: `${prefix}${i}`,
+        path: `/${prefix}`,
+        country: "DE",
+        region,
+        cityId,
+      }));
+    await seedEvents(sql, w.shared, [
+      ...from(6, "berlin", "DE-BE", BERLIN_ID),
+      ...from(2, "potsdam", "DE-BB", POTSDAM_ID),
+      { ts: "2026-12-08T10:00:00Z", visitor: "berlin0", country: "DE", region: "DE-BE" },
+      {
+        ts: "2026-12-04T10:00:02Z",
+        visitor: "berlin0",
+        type: "engagement",
+        seconds: 80,
+        country: "DE",
+        region: "DE-BE",
+        cityId: BERLIN_ID,
+      },
+    ]);
+    const client = await connect(w.app, w.token);
+    return { ...w, client, args: { project_id: w.shared, ...DATES } };
+  }
+
+  it("returns the geography report exactly as the dashboard computes it", async () => {
+    const t = await placed();
+    const { data } = await call(t.client, "get_geography", t.args);
+    expect(data).toEqual({
+      ...DATES,
+      minVisitors: testConfig.geoMinVisitors,
+      countries: JSON.parse(
+        JSON.stringify(await getGeography(sql, t.project, RANGE, testConfig.geoMinVisitors)),
+      ),
+    });
+    // Potsdam and its region have two visitors: grouped, never named.
+    expect(JSON.stringify(data)).toContain('"kind":"other"');
+    expect(JSON.stringify(data)).not.toMatch(/Potsdam|Brandenburg|DE-BB/);
+  });
+
+  it("returns visitor lifespan and time on site as the report functions do", async () => {
+    const t = await placed();
+    expect((await call(t.client, "get_lifespan", t.args)).data).toEqual({
+      ...DATES,
+      ...(await getLifespan(sql, t.project, RANGE)),
+    });
+    const engagement = (await call(t.client, "get_engagement", t.args)).data;
+    expect(engagement).toEqual({ ...DATES, ...(await getEngagement(sql, t.project, RANGE)) });
+    expect(engagement).toMatchObject({ avgTimeOnSiteSeconds: 80, estimated: false });
+    expect(engagement.measuredShare).toBeGreaterThan(0);
+    expect(engagement.medianTimeOnSiteSeconds).toBe(80);
+  });
+
+  it("narrows totals, time series, breakdowns and engagement to a place", async () => {
+    const t = await placed();
+    const berlin = { ...t.args, country: "DE", region: "DE-BE" };
+    const overview = (await call(t.client, "get_overview", berlin)).data;
+    expect(overview).toEqual({
+      ...DATES,
+      place: { country: "DE", region: "DE-BE", city: null, name: "Berlin, Germany" },
+      visitors: 6,
+      pageviews: 7,
+      sessions: 7,
+    });
+    // The same totals for the whole project are larger.
+    expect((await call(t.client, "get_overview", t.args)).data.visitors).toBe(10);
+    const days = (await call(t.client, "get_timeseries", { ...t.args, country: "DE" })).data
+      .days as { day: string; visitors: number }[];
+    expect(days.find((d) => d.day === "2026-12-04")!.visitors).toBe(8);
+    expect(days.find((d) => d.day === "2026-12-02")!.visitors).toBe(0);
+    const pages = await call(t.client, "get_breakdown", {
+      ...t.args,
+      dimension: "page",
+      country: "DE",
+      region: "DE-BE",
+      city: BERLIN_ID,
+    });
+    expect(pages.data.rows).toEqual([{ value: "/berlin", visitors: 6, pageviews: 6 }]);
+    expect(pages.data.place).toMatchObject({ city: BERLIN_ID, name: "Berlin, Berlin, Germany" });
+    const engagement = await call(t.client, "get_engagement", berlin);
+    expect(engagement.data).toMatchObject({ sessions: 7, avgTimeOnSiteSeconds: 80 });
+  });
+
+  it("refuses a place below the minimum without giving figures", async () => {
+    const t = await placed();
+    for (const place of [
+      { country: "DE", region: "DE-BB" },
+      { country: "DE", region: "DE-BB", city: String(POTSDAM_ID) },
+    ]) {
+      const res = await call(t.client, "get_overview", { ...t.args, ...place });
+      expect(res.isError).toBe(true);
+      expect(res.text).toContain("not enough visitors");
+      expect(res.text).toContain("at least 5 visitors");
+      expect(res.text).not.toMatch(/\b2 visitors|Potsdam|Brandenburg/);
+      expect(res.data).toBeUndefined();
+    }
+  });
+
+  it("describes the accepted form for a place it does not recognise", async () => {
+    const t = await placed();
+    for (const place of [
+      { country: "Germany" },
+      { country: "DE", region: "Bavaria" },
+      { country: "DE", city: "Berlin" },
+      { region: "DE-BE" },
+    ]) {
+      const res = await call(t.client, "get_engagement", { ...t.args, ...place });
+      expect(res.isError, JSON.stringify(place)).toBe(true);
+      expect(res.text).toContain("two-letter country code");
+    }
+  });
+
+  it("applies project visibility before anything about a place", async () => {
+    const t = await placed();
+    const stranger = await signIn(t.app, t.oidc, { sub: "stranger" });
+    const client = await connect(t.app, await tokenFor(stranger));
+    for (const tool of ["get_geography", "get_lifespan"]) {
+      const res = await call(client, tool, t.args);
+      expect(res.isError).toBe(true);
+      expect(res.text).toContain("No project with id");
+    }
+    const narrowed = await call(client, "get_overview", { ...t.args, country: "DE" });
+    expect(narrowed.text).toContain("No project with id");
   });
 });

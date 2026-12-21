@@ -17,8 +17,12 @@ function page(opts: {
   storage?: Map<string, string> | "blocked";
   projectKey?: string | null;
   beacon?: boolean;
+  /** Start in a background tab. */
+  hidden?: boolean;
 }) {
   const sent: Sent[] = [];
+  // A clock the test moves by hand, so visible time is exact.
+  const clock = { ms: 1_800_000_000_000 };
   const listeners: Record<string, () => void> = {};
   const location = new URL(opts.url);
   const storage = opts.storage ?? new Map<string, string>();
@@ -31,6 +35,10 @@ function page(opts: {
   };
   const context = {
     document: {
+      hidden: opts.hidden ?? false,
+      addEventListener: (type: string, fn: () => void) => {
+        listeners[type] = fn;
+      },
       referrer: opts.referrer ?? "",
       currentScript: {
         src: "https://analytics.test/t.js",
@@ -64,6 +72,7 @@ function page(opts: {
       listeners[type] = fn;
     },
     crypto: globalThis.crypto,
+    Date: { now: () => clock.ms },
     Intl,
     URL,
     Uint8Array,
@@ -71,13 +80,34 @@ function page(opts: {
     window: {} as { analytics?: { track(name: string, props?: unknown): void } },
   };
   vm.runInNewContext(minified, context);
-  return { sent, context, listeners, location };
+  return {
+    sent,
+    context,
+    listeners,
+    location,
+    /** Lets `seconds` pass. */
+    wait(seconds: number) {
+      clock.ms += seconds * 1000;
+    },
+    /** Switches to another tab (hidden) or back (visible), as a browser reports it. */
+    setHidden(hidden: boolean) {
+      context.document.hidden = hidden;
+      listeners.visibilitychange!();
+    },
+    /** Closes the tab: browsers report hidden first, then pagehide. */
+    close() {
+      context.document.hidden = true;
+      listeners.visibilitychange!();
+      listeners.pagehide!();
+    },
+    engagement: () => sent.filter((e) => e.type === "engagement"),
+  };
 }
 
 describe("tracking snippet", () => {
-  it("is the current build of tracker/t.js and stays under 2 KB", async () => {
+  it("is the current build of tracker/t.js and stays under 2.5 KB", async () => {
     expect(minified).toBe(await minifyTracker());
-    expect(Buffer.byteLength(minified)).toBeLessThan(2048);
+    expect(Buffer.byteLength(minified)).toBeLessThan(2560);
   });
 
   it("is served at /t.js as cacheable JavaScript", async () => {
@@ -146,5 +176,86 @@ describe("tracking snippet", () => {
   it("falls back to fetch without sendBeacon, and does nothing without a project key", () => {
     expect(page({ url: "https://example.com/", beacon: false }).sent).toHaveLength(1);
     expect(page({ url: "https://example.com/", projectKey: null }).sent).toHaveLength(0);
+  });
+
+  it("sends the visible time when the tab is closed", () => {
+    const p = page({ url: "https://example.com/pricing" });
+    p.wait(40);
+    p.close();
+    expect(p.engagement()).toHaveLength(1);
+    expect(p.engagement()[0]).toMatchObject({
+      key: "pk_test",
+      type: "engagement",
+      seconds: 40,
+      elapsed: 40,
+      url: "https://example.com/pricing",
+      visitor: p.sent[0]!.visitor,
+    });
+  });
+
+  it("does not count time spent in a background tab", () => {
+    const p = page({ url: "https://example.com/" });
+    p.wait(10);
+    p.setHidden(true);
+    p.wait(300);
+    p.setHidden(false);
+    p.wait(20);
+    p.close();
+    expect(p.engagement().map((e) => e.seconds)).toEqual([10, 20]);
+    // Each is dated from the page visit, 10 and 330 seconds before it was sent.
+    expect(p.engagement().map((e) => e.elapsed)).toEqual([10, 330]);
+  });
+
+  it("counts nothing for a page opened in a background tab until it is shown", () => {
+    const p = page({ url: "https://example.com/", hidden: true });
+    p.wait(120);
+    p.setHidden(false);
+    p.wait(5);
+    p.close();
+    expect(p.engagement().map((e) => e.seconds)).toEqual([5]);
+  });
+
+  it("sends a route's visible time before the next route's page visit", () => {
+    const p = page({ url: "https://example.com/" });
+    p.wait(15);
+    p.context.history.pushState({}, "", "/about");
+    p.wait(7);
+    p.close();
+    expect(p.sent.map((e) => [e.type, new URL(e.url as string).pathname, e.seconds])).toEqual([
+      ["pageview", "/", undefined],
+      ["engagement", "/", 15],
+      ["pageview", "/about", undefined],
+      ["engagement", "/about", 7],
+    ]);
+  });
+
+  it("sends nothing for a page closed within a second, and never the same time twice", () => {
+    const quick = page({ url: "https://example.com/" });
+    quick.close();
+    expect(quick.engagement()).toHaveLength(0);
+
+    const p = page({ url: "https://example.com/" });
+    p.wait(3);
+    p.close();
+    p.listeners.pagehide!();
+    expect(p.engagement().map((e) => e.seconds)).toEqual([3]);
+  });
+
+  it("produces engagement events the ingestion endpoint accepts", async () => {
+    const p = page({ url: "https://example.com/" });
+    p.wait(12);
+    p.close();
+    const { app } = makeApp(sql);
+    const [user] = await sql`insert into users (oauth_sub, email) values ('o', 'o@x.test')
+                             returning id`;
+    await sql`insert into projects (owner_id, name, write_key) values (${user!.id}, 's', 'pk_test')`;
+    for (const body of p.sent) {
+      const res = await app.request("/ingest", { method: "POST", body: JSON.stringify(body) });
+      expect(res.status).toBe(202);
+    }
+    expect(await sql`select type, engaged_seconds from events order by type`).toEqual([
+      { type: "engagement", engaged_seconds: 12 },
+      { type: "pageview", engaged_seconds: null },
+    ]);
   });
 });

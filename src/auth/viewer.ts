@@ -7,6 +7,8 @@ import { SESSION_COOKIE, type UserRow, userForSession, userForToken } from "./cr
 /** The authenticated requester. The same shape whether they came by session or token. */
 export type Viewer = {
   id: string;
+  /** The viewer's own Hack Club Auth ID. */
+  sub: string;
   email: string;
   name: string;
   slackId: string | null;
@@ -14,6 +16,8 @@ export type Viewer = {
   /** True for admins and the superadmin. */
   isAdmin: boolean;
   via: "session" | "token";
+  /** The access token's ID when the viewer came by token. Never the token itself. */
+  tokenId?: string;
 };
 
 export type Env = { Variables: { viewer: Viewer } };

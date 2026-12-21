@@ -18,6 +18,10 @@ export const CSV_COLUMNS = [
   "os",
   "visitor_id",
   "props",
+  // Added later, so they come last: scripts that read columns by position keep working.
+  "region",
+  "city",
+  "engaged_seconds",
 ] as const;
 
 /** RFC 4180 quoting: fields with a comma, quote or line break are quoted, quotes doubled. */
@@ -38,11 +42,12 @@ export function exportCsv(
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   const cursor = sql`
-    select ts, type, name, path, referrer_host as referrer, utm_source, utm_medium, utm_campaign,
-           country, timezone, device, browser, os, visitor_id, props::text as props
-    from events
-    where project_id = ${project.id} and ts >= ${range.from} and ts < ${range.to}
-    order by ts`.cursor(2000);
+    select e.ts, e.type, e.name, e.path, e.referrer_host as referrer, e.utm_source, e.utm_medium,
+           e.utm_campaign, e.country, e.region, c.name as city, e.timezone, e.device, e.browser,
+           e.os, e.visitor_id, e.props::text as props, e.engaged_seconds
+    from events e left join cities c on c.id = e.city_id
+    where e.project_id = ${project.id} and e.ts >= ${range.from} and e.ts < ${range.to}
+    order by e.ts`.cursor(2000);
   const batches = cursor[Symbol.asyncIterator]();
   let headerSent = false;
 

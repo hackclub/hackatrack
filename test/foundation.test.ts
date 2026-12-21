@@ -1,3 +1,7 @@
+import { cp, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import postgres from "postgres";
 import { describe, expect, it } from "vitest";
 import { ConfigError, loadConfig } from "../src/config.ts";
 import {
@@ -7,6 +11,7 @@ import {
   migrate,
   type Sql,
 } from "../src/db.ts";
+import { testDatabaseUrl } from "./global-setup.ts";
 import { makeApp, useDb } from "./helpers.ts";
 
 const sql = useDb();
@@ -86,6 +91,57 @@ describe("schema", () => {
     await expect(
       sql`insert into access_tokens (user_id, name, token_hash) values (${a}, 'u', 'h')`,
     ).rejects.toThrow(/unique/);
+  });
+});
+
+describe("migration 003 on a database that already has events", () => {
+  it("keeps existing events, leaves the new columns empty, and allows engagement events", async () => {
+    // A second copy of the schema, built up to migration 002 and filled before 003 runs.
+    const schema = "migration_003_test";
+    const scoped = postgres(testDatabaseUrl(), {
+      max: 1,
+      onnotice: () => {},
+      connection: { search_path: schema },
+    }) as unknown as Sql;
+    const before = await mkdtemp(join(tmpdir(), "migrations-"));
+    const migrations = new URL("../migrations/", import.meta.url).pathname;
+    try {
+      await scoped.unsafe(`drop schema if exists ${schema} cascade; create schema ${schema}`);
+      for (const file of ["001_init.sql", "002_leaderboard.sql"]) {
+        await cp(join(migrations, file), join(before, file));
+      }
+      await migrate(scoped, before);
+      const ts = new Date("2026-11-15T12:00:00Z");
+      await ensureEventPartition(scoped, ts);
+      await scoped`insert into events (project_id, ts, type, visitor_id, country, path)
+                   values ('00000000-0000-0000-0000-000000000001', ${ts}, 'pageview', 'v1', 'DE', '/a')`;
+      await expect(
+        scoped`insert into events (project_id, ts, type, visitor_id)
+               values ('00000000-0000-0000-0000-000000000001', ${ts}, 'engagement', 'v1')`,
+      ).rejects.toThrow(/check/);
+
+      // Every later migration applies too; 003 is the one under test here.
+      expect((await migrate(scoped))[0]).toBe("003_geo_engagement.sql");
+
+      expect(await scoped`select * from events`).toMatchObject([
+        {
+          type: "pageview",
+          visitor_id: "v1",
+          country: "DE",
+          path: "/a",
+          region: null,
+          city_id: null,
+          engaged_seconds: null,
+        },
+      ]);
+      await scoped`insert into events (project_id, ts, type, visitor_id, engaged_seconds)
+                   values ('00000000-0000-0000-0000-000000000001', ${ts}, 'engagement', 'v1', 30)`;
+      expect(await scoped`select count(*)::int as n from events`).toEqual([{ n: 2 }]);
+    } finally {
+      await scoped.unsafe(`drop schema if exists ${schema} cascade`);
+      await scoped.end();
+      await rm(before, { recursive: true, force: true });
+    }
   });
 });
 

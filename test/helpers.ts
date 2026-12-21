@@ -3,7 +3,8 @@ import { createApp, type Deps } from "../src/app.ts";
 import type { Claims, OidcClient } from "../src/auth/oidc.ts";
 import type { Config } from "../src/config.ts";
 import { connect, ensureEventPartition, type Sql } from "../src/db.ts";
-import { createGeo } from "../src/ingest/derive.ts";
+import { createGeo, type Place } from "../src/ingest/derive.ts";
+import { PlaceRegistry } from "../src/ingest/places.ts";
 import { MemoryRateLimiter } from "../src/ingest/ratelimit.ts";
 import { LeaderboardCache } from "../src/leaderboard.ts";
 import { WriteKeyCache } from "../src/routes/ingest.ts";
@@ -21,7 +22,10 @@ export const testConfig: Config = {
   superadminSlackId: "USUPER01",
   trustedProxy: false,
   rateLimitPerMinute: 600,
+  apiRateLimitPerMinute: 120,
   retentionMonths: 13,
+  geoMinVisitors: 5,
+  stripeAllowTestKeys: false,
 };
 
 /** A connection to the test database that is emptied before every test in the file. */
@@ -33,7 +37,9 @@ export function useDb(): Sql {
       join pg_class c on c.oid = i.inhrelid
       join pg_class p on p.oid = i.inhparent where p.relname = 'events'`;
     for (const { name } of parts) await sql.unsafe(`drop table ${name}`);
-    await sql`truncate users, sessions, access_tokens, admins, admin_changes, projects, events
+    await sql`truncate users, sessions, access_tokens, admins, admin_changes, projects, events,
+                      reported_sales, stripe_connections, stripe_payments, fx_rates,
+                       regions, cities
               restart identity cascade`;
     await ensureEventPartition(sql, new Date());
   });
@@ -55,10 +61,23 @@ export class StubOidc implements OidcClient {
   }
 }
 
-/** Known addresses resolve to a country; everything else falls back to the timezone. */
-export const testGeo = createGeo(
-  (ip) => ({ "203.0.113.7": "DE", "198.51.100.9": "US" })[ip] ?? null,
-);
+export const BERLIN = { id: 2950159, name: "Berlin", lat: 52.52, lon: 13.4 };
+export const SAN_FRANCISCO = { id: 5391959, name: "San Francisco", lat: 37.77, lon: -122.42 };
+
+const KNOWN_ADDRESSES: Record<string, Partial<Place>> = {
+  // A country and nothing finer, as a Country database or a sparse record gives.
+  "203.0.113.7": { country: "DE" },
+  "198.51.100.9": { country: "US" },
+  "203.0.113.20": { country: "DE", region: { code: "DE-BE", name: "Berlin" }, city: BERLIN },
+  "198.51.100.20": {
+    country: "US",
+    region: { code: "US-CA", name: "California" },
+    city: SAN_FRANCISCO,
+  },
+};
+
+/** Known addresses resolve to a place; everything else falls back to the timezone. */
+export const testGeo = createGeo((ip) => KNOWN_ADDRESSES[ip] ?? null);
 
 export function makeApp(sql: Sql, overrides: Partial<Deps> = {}) {
   const oidc = new StubOidc();
@@ -67,10 +86,13 @@ export function makeApp(sql: Sql, overrides: Partial<Deps> = {}) {
     config: testConfig,
     oidc,
     rateLimiter: new MemoryRateLimiter(testConfig.rateLimitPerMinute),
+    apiLimiter: new MemoryRateLimiter(testConfig.apiRateLimitPerMinute),
     geo: testGeo,
+    places: new PlaceRegistry(sql),
     writeKeys: new WriteKeyCache(sql),
     // No caching in tests: every request recomputes the totals.
     leaderboard: new LeaderboardCache(sql, 0),
+    stripe: null,
     ...overrides,
   };
   const app = createApp(deps);
@@ -129,7 +151,11 @@ export async function createProjectVia(c: Client, name: string, shared = true): 
 export type SeedEvent = {
   ts: string | Date;
   visitor: string;
-  type?: "pageview" | "custom";
+  type?: "pageview" | "custom" | "engagement";
+  /** Visible seconds; only meaningful on engagement events. */
+  seconds?: number;
+  region?: string | null;
+  cityId?: number | null;
   name?: string;
   path?: string;
   referrer?: string | null;
@@ -158,6 +184,9 @@ export async function seedEvents(sql: Sql, projectId: string, events: SeedEvent[
     type: e.type ?? "pageview",
     name: e.name ?? null,
     path: e.path ?? (e.type === "custom" ? null : "/"),
+    region: e.region ?? null,
+    city_id: e.cityId ?? null,
+    engaged_seconds: e.type === "engagement" ? (e.seconds ?? 1) : null,
     referrer_host: e.referrer ?? null,
     utm_source: e.utmSource ?? null,
     country: e.country ?? null,

@@ -9,7 +9,14 @@ export const TOKEN_PREFIX = "pat_";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
-export type UserRow = { id: string; email: string; name: string; slackId: string | null };
+export type UserRow = {
+  id: string;
+  /** The Hack Club Auth subject identifier this account signs in with. */
+  sub: string;
+  email: string;
+  name: string;
+  slackId: string | null;
+};
 
 /** Creates the account on first sign-in; afterwards refreshes email, name and Slack ID. */
 export async function upsertUser(sql: Sql, claims: Claims): Promise<string> {
@@ -36,7 +43,7 @@ export async function deleteSession(sql: Sql, value: string): Promise<void> {
 
 export async function userForSession(sql: Sql, value: string): Promise<UserRow | null> {
   const [row] = await sql<UserRow[]>`
-    select u.id, u.email, u.name, u.slack_id as "slackId"
+    select u.id, u.oauth_sub as sub, u.email, u.name, u.slack_id as "slackId"
     from sessions s join users u on u.id = s.user_id
     where s.id = ${sha256(value)} and s.expires_at > now()`;
   return row ?? null;
@@ -72,16 +79,20 @@ export async function revokeToken(sql: Sql, userId: string, tokenId: string): Pr
   return rows.length > 0;
 }
 
-/** Resolves a bearer token to its user and records the use. */
-export async function userForToken(sql: Sql, value: string): Promise<UserRow | null> {
+/** Resolves a bearer token to its user and the token's own ID, and records the use. */
+export async function userForToken(
+  sql: Sql,
+  value: string,
+): Promise<(UserRow & { tokenId: string }) | null> {
   if (!value.startsWith(TOKEN_PREFIX)) return null;
-  const [row] = await sql<UserRow[]>`
+  const [row] = await sql<(UserRow & { tokenId: string })[]>`
     with used as (
       update access_tokens set last_used_at = now()
       where token_hash = ${sha256(value)} and revoked_at is null
-      returning user_id
+      returning id, user_id
     )
-    select u.id, u.email, u.name, u.slack_id as "slackId"
+    select u.id, u.oauth_sub as sub, u.email, u.name, u.slack_id as "slackId",
+           used.id::text as "tokenId"
     from used join users u on u.id = used.user_id`;
   return row ?? null;
 }

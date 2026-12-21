@@ -56,14 +56,44 @@ export function parseRange(
   return { from: first, to: new Date(last.getTime() + DAY_MS) };
 }
 
-/** Events in range, each flagged when it starts a new session for its visitor. */
-const sessionised = (sql: Sql, project: VisibleProject, range: Range) => sql`
+/**
+ * True for events that count as activity. Engagement events only carry how long a
+ * page was visible: they are not page visits, must not start a session, and must
+ * not make a visitor count anywhere they have no other event. Every query that
+ * counts visitors, page visits or sessions applies this.
+ */
+export const countable = (sql: Sql) => sql`type <> 'engagement'`;
+
+declare const placeBrand: unique symbol;
+
+/**
+ * A place reports may be narrowed to. Only resolvePlace produces one, after checking
+ * that a region or city has enough visitors to be reported on by name.
+ */
+export type VisiblePlace = {
+  country: string;
+  countryName: string;
+  region: { code: string; name: string } | null;
+  city: { id: number; name: string } | null;
+  readonly [placeBrand]: true;
+};
+
+const inPlace = (sql: Sql, place?: VisiblePlace) => {
+  if (!place) return sql``;
+  return sql`and country = ${place.country}
+    ${place.region ? sql`and region = ${place.region.code}` : sql``}
+    ${place.city ? sql`and city_id = ${place.city.id}` : sql``}`;
+};
+
+/** Countable events in range, each flagged when it starts a new session for its visitor. */
+const sessionised = (sql: Sql, project: VisibleProject, range: Range, place?: VisiblePlace) => sql`
   select visitor_id, ts, type,
          case when ts - lag(ts) over (partition by visitor_id order by ts)
                    <= ${`${SESSION_GAP_MINUTES} minutes`}::interval
               then 0 else 1 end as new_session
   from events
-  where project_id = ${project.id} and ts >= ${range.from} and ts < ${range.to}`;
+  where project_id = ${project.id} and ts >= ${range.from} and ts < ${range.to}
+    and ${countable(sql)} ${inPlace(sql, place)}`;
 
 export type Overview = { visitors: number; pageviews: number; sessions: number };
 
@@ -71,9 +101,10 @@ export async function getOverview(
   sql: Sql,
   project: VisibleProject,
   range: Range,
+  place?: VisiblePlace,
 ): Promise<Overview> {
   const [row] = await sql<Overview[]>`
-    with e as (${sessionised(sql, project, range)})
+    with e as (${sessionised(sql, project, range, place)})
     select count(distinct visitor_id)::int as visitors,
            (count(*) filter (where type = 'pageview'))::int as pageviews,
            coalesce(sum(new_session), 0)::int as sessions
@@ -88,6 +119,7 @@ export function getTimeseries(
   sql: Sql,
   project: VisibleProject,
   range: Range,
+  place?: VisiblePlace,
 ): Promise<DayPoint[]> {
   return sql<DayPoint[]>`
     with days as (
@@ -100,6 +132,7 @@ export function getTimeseries(
                count(*) filter (where type = 'pageview') as pageviews
         from events
         where project_id = ${project.id} and ts >= ${range.from} and ts < ${range.to}
+          and ${countable(sql)} ${inPlace(sql, place)}
         group by 1, 2
       ) per_visitor
       group by 1
@@ -140,8 +173,10 @@ export function getBreakdown(
   range: Range,
   dimension: Dimension,
   limit = 10,
+  place?: VisiblePlace,
 ): Promise<BreakdownRow[]> {
-  const inRange = sql`project_id = ${project.id} and ts >= ${range.from} and ts < ${range.to}`;
+  const inRange = sql`project_id = ${project.id} and ts >= ${range.from} and ts < ${range.to}
+                      and ${countable(sql)} ${inPlace(sql, place)}`;
   // Two steps (one row per visitor and value, then one row per value) instead of
   // count(distinct), because Postgres can hash and parallelise this form.
   const perVisitor = sql`visitor_id, count(*) filter (where type = 'pageview') as pageviews`;
@@ -203,34 +238,405 @@ export type Engagement = {
   sessions: number;
   /** Null when the range has no sessions. */
   pagesPerSession: number | null;
+  /** Time between a session's first and last event. Zero for a one-page session. */
   avgSessionSeconds: number | null;
   /** Share of sessions with exactly one page visit, 0 to 1. */
   singlePageRate: number | null;
+  /**
+   * Time on site per session. Measured from the visible time the snippet reports,
+   * over the sessions that have any; when none has, the first-to-last-event time
+   * of every session is used instead and `estimated` is true.
+   */
+  avgTimeOnSiteSeconds: number | null;
+  medianTimeOnSiteSeconds: number | null;
+  /** Share of sessions with measured visible time, 0 to 1. Null when there are no sessions. */
+  measuredShare: number | null;
+  estimated: boolean;
 };
 
 export async function getEngagement(
   sql: Sql,
   project: VisibleProject,
   range: Range,
+  place?: VisiblePlace,
 ): Promise<Engagement> {
-  const [row] = await sql<Engagement[]>`
-    with e as (${sessionised(sql, project, range)}),
+  const gap = sql`${`${SESSION_GAP_MINUTES} minutes`}::interval`;
+  const [row] = await sql<
+    (Omit<
+      Engagement,
+      "avgTimeOnSiteSeconds" | "medianTimeOnSiteSeconds" | "measuredShare" | "estimated"
+    > & {
+      measured: number;
+      avgEngaged: number | null;
+      medianEngaged: number | null;
+      medianSessionSeconds: number | null;
+    })[]
+  >`
+    with e as (
+      -- Sessions are cut on countable events only: an engagement row never opens one.
+      select visitor_id, ts, type, engaged_seconds,
+             case when type = 'engagement' then 0
+                  when ts - max(ts) filter (where ${countable(sql)}) over (
+                         partition by visitor_id order by ts
+                         rows between unbounded preceding and 1 preceding) <= ${gap}
+                  then 0 else 1 end as new_session
+      from events
+      where project_id = ${project.id} and ts >= ${range.from} and ts < ${range.to}
+        ${inPlace(sql, place)}
+    ),
     s as (
-      select visitor_id, ts, type,
+      -- Each engagement row joins the session of the countable event before it.
+      select visitor_id, ts, type, engaged_seconds,
              sum(new_session) over (partition by visitor_id order by ts) as session_no
       from e
     ),
     per_session as (
       select count(*) filter (where type = 'pageview') as pageviews,
-             extract(epoch from max(ts) - min(ts)) as seconds
+             extract(epoch from max(ts) filter (where ${countable(sql)})
+                              - min(ts) filter (where ${countable(sql)})) as seconds,
+             sum(engaged_seconds) as engaged
       from s group by visitor_id, session_no
+      -- Visible time whose page visit lies before the range belongs to no session here.
+      having count(*) filter (where ${countable(sql)}) > 0
     )
     select count(*)::int as sessions,
            avg(pageviews)::float8 as "pagesPerSession",
            avg(seconds)::float8 as "avgSessionSeconds",
-           (count(*) filter (where pageviews = 1))::float8 / nullif(count(*), 0) as "singlePageRate"
+           (count(*) filter (where pageviews = 1))::float8 / nullif(count(*), 0) as "singlePageRate",
+           (count(engaged))::int as measured,
+           avg(engaged)::float8 as "avgEngaged",
+           (percentile_cont(0.5) within group (order by engaged))::float8 as "medianEngaged",
+           (percentile_cont(0.5) within group (order by seconds))::float8 as "medianSessionSeconds"
     from per_session`;
-  return row!;
+  const { measured, avgEngaged, medianEngaged, medianSessionSeconds, ...base } = row!;
+  const estimated = base.sessions > 0 && measured === 0;
+  return {
+    ...base,
+    avgTimeOnSiteSeconds: estimated ? base.avgSessionSeconds : avgEngaged,
+    medianTimeOnSiteSeconds: estimated ? medianSessionSeconds : medianEngaged,
+    measuredShare: base.sessions > 0 ? measured / base.sessions : null,
+    estimated,
+  };
+}
+
+export type Lifespan = {
+  /** Visitors with an event in the range. */
+  visitors: number;
+  /** Of those, how many were seen on more than one UTC day, across all retained events. */
+  returning: number;
+  /** returning / visitors, 0 to 1. Null when the range has no visitors. */
+  returningShare: number | null;
+  /** Days between first and last visit, over returning visitors only. Null when there are none. */
+  avgLifespanDays: number | null;
+  medianLifespanDays: number | null;
+};
+
+const oneDecimal = (n: number | null) => (n === null ? null : Math.round(n * 10) / 10);
+
+/**
+ * How long visitors keep coming back. First and last visit come from every retained
+ * event, not only the range, so a visitor's history is not cut off at its edges.
+ */
+export async function getLifespan(
+  sql: Sql,
+  project: VisibleProject,
+  range: Range,
+): Promise<Lifespan> {
+  const [row] = await sql<
+    { visitors: number; returning: number; avg: number | null; median: number | null }[]
+  >`
+    with active as (
+      select distinct visitor_id from events
+      where project_id = ${project.id} and ts >= ${range.from} and ts < ${range.to}
+        and ${countable(sql)}
+    ), span as (
+      select e.visitor_id,
+             extract(epoch from max(e.ts) - min(e.ts)) / 86400 as days,
+             count(distinct date_trunc('day', e.ts, 'UTC')) as days_seen
+      from events e join active a using (visitor_id)
+      where e.project_id = ${project.id} and ${countable(sql)}
+      group by 1
+    )
+    select count(*)::int as visitors,
+           (count(*) filter (where days_seen > 1))::int as returning,
+           (avg(days) filter (where days_seen > 1))::float8 as avg,
+           (percentile_cont(0.5) within group (order by days)
+              filter (where days_seen > 1))::float8 as median
+    from span`;
+  const { visitors, returning, avg, median } = row!;
+  return {
+    visitors,
+    returning,
+    returningShare: visitors > 0 ? returning / visitors : null,
+    avgLifespanDays: oneDecimal(avg),
+    medianLifespanDays: oneDecimal(median),
+  };
+}
+
+export const OTHER = "Other";
+
+/** How a row of the geography report is labelled: a real place, a group of small ones, or no data. */
+export type PlaceKind = "named" | "other" | "unknown";
+
+export type GeoCity = {
+  kind: PlaceKind;
+  /** GeoNames ID. Null for "Other" and "Unknown". */
+  id: number | null;
+  name: string;
+  visitors: number;
+  pageviews: number;
+  lat: number | null;
+  lon: number | null;
+};
+
+export type GeoRegion = {
+  kind: PlaceKind;
+  /** ISO 3166-2 code. Null for "Other" and "Unknown". */
+  code: string | null;
+  name: string;
+  visitors: number;
+  pageviews: number;
+  cities: GeoCity[];
+};
+
+export type GeoCountry = {
+  kind: "named" | "unknown";
+  /** ISO 3166-1 alpha-2 code. Null when the country is unknown. */
+  code: string | null;
+  name: string;
+  visitors: number;
+  pageviews: number;
+  regions: GeoRegion[];
+};
+
+const countryNames = new Intl.DisplayNames(["en"], { type: "region" });
+
+export function countryName(code: string): string {
+  try {
+    return countryNames.of(code) ?? code;
+  } catch {
+    return code;
+  }
+}
+
+const knownCountries = new Intl.DisplayNames(["en"], { type: "region", fallback: "none" });
+
+/** Whether a two-letter code names a real country or territory. "ZZ" and unassigned codes do not. */
+function isCountry(code: string): boolean {
+  try {
+    return code !== "ZZ" && knownCountries.of(code) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+const byVisitors = <T extends { kind: string; visitors: number; pageviews: number; name: string }>(
+  a: T,
+  b: T,
+) =>
+  b.visitors - a.visitors ||
+  b.pageviews - a.pageviews ||
+  Number(a.kind !== "named") - Number(b.kind !== "named") ||
+  a.name.localeCompare(b.name);
+
+/**
+ * Visitors and page visits by country, with regions beneath each country and cities
+ * beneath each region. A region or city with fewer than `minVisitors` visitors in the
+ * range is never named: its visitors are counted under "Other" for its parent. This
+ * is the only place that decision is made; the table and the map both read its result.
+ *
+ * A visitor seen in two places counts in both, and once in whatever contains both.
+ */
+export async function getGeography(
+  sql: Sql,
+  project: VisibleProject,
+  range: Range,
+  minVisitors: number,
+): Promise<GeoCountry[]> {
+  const rows = await sql<
+    {
+      country: string | null;
+      regionKey: string | null;
+      cityKey: number | null;
+      level: number;
+      visitors: number;
+      pageviews: number;
+    }[]
+  >`
+    with v as (
+      select country, region, city_id, visitor_id,
+             count(*) filter (where type = 'pageview') as pageviews
+      from events
+      where project_id = ${project.id} and ts >= ${range.from} and ts < ${range.to}
+        and ${countable(sql)}
+      group by 1, 2, 3, 4
+    ), r as (
+      select country, region, count(distinct visitor_id) as n
+      from v where region is not null group by 1, 2
+    ), c as (
+      select city_id, count(distinct visitor_id) as n
+      from v where city_id is not null group by 1
+    ), labelled as (
+      -- '' and 0 stand for unknown, '~' and -1 for a place too small to name.
+      select v.country, v.visitor_id, v.pageviews,
+             case when v.region is null then ''
+                  when r.n >= ${minVisitors} then v.region else '~' end as region_key,
+             case when v.city_id is null then 0
+                  when c.n >= ${minVisitors} and (v.region is null or r.n >= ${minVisitors})
+                  then v.city_id else -1 end as city_key
+      from v
+      left join r on r.country = v.country and r.region = v.region
+      left join c on c.city_id = v.city_id
+    )
+    select country, region_key as "regionKey", city_key as "cityKey",
+           (grouping(region_key) + grouping(city_key))::int as level,
+           count(distinct visitor_id)::int as visitors, sum(pageviews)::int as pageviews
+    from labelled
+    group by grouping sets ((country), (country, region_key), (country, region_key, city_key))`;
+
+  const regionCodes = [
+    ...new Set(rows.map((r) => r.regionKey).filter((k): k is string => !!k && k !== "~")),
+  ];
+  const cityIds = [...new Set(rows.map((r) => r.cityKey).filter((k): k is number => !!k && k > 0))];
+  const regionNames = new Map(
+    regionCodes.length
+      ? (
+          await sql<{ code: string; name: string }[]>`
+            select code, name from regions where code in ${sql(regionCodes)}`
+        ).map((r) => [r.code, r.name])
+      : [],
+  );
+  const cityRows = new Map(
+    cityIds.length
+      ? (
+          await sql<{ id: number; name: string; lat: number | null; lon: number | null }[]>`
+            select id, name, lat, lon from cities where id in ${sql(cityIds)}`
+        ).map((c) => [c.id, c])
+      : [],
+  );
+
+  const countries = new Map<string, GeoCountry>();
+  const regions = new Map<string, GeoRegion>();
+  // Level 2 rows are countries, 1 regions, 0 cities; parents are built first.
+  for (const row of [...rows].sort((a, b) => b.level - a.level)) {
+    const counts = { visitors: row.visitors, pageviews: row.pageviews };
+    const countryKey = row.country ?? "";
+    if (row.level === 2) {
+      countries.set(countryKey, {
+        kind: row.country ? "named" : "unknown",
+        code: row.country,
+        name: row.country ? countryName(row.country) : UNKNOWN,
+        ...counts,
+        regions: [],
+      });
+    } else if (row.level === 1) {
+      const key = row.regionKey as string;
+      const region: GeoRegion =
+        key === ""
+          ? { kind: "unknown", code: null, name: UNKNOWN, ...counts, cities: [] }
+          : key === "~"
+            ? { kind: "other", code: null, name: OTHER, ...counts, cities: [] }
+            : {
+                kind: "named",
+                code: key,
+                name: regionNames.get(key) ?? key,
+                ...counts,
+                cities: [],
+              };
+      regions.set(`${countryKey}|${key}`, region);
+      countries.get(countryKey)?.regions.push(region);
+    } else {
+      const key = row.cityKey as number;
+      const known = cityRows.get(key);
+      const city: GeoCity =
+        key === 0
+          ? { kind: "unknown", id: null, name: UNKNOWN, ...counts, lat: null, lon: null }
+          : key === -1 || !known
+            ? { kind: "other", id: null, name: OTHER, ...counts, lat: null, lon: null }
+            : {
+                kind: "named",
+                id: key,
+                name: known.name,
+                ...counts,
+                lat: known.lat,
+                lon: known.lon,
+              };
+      regions.get(`${countryKey}|${row.regionKey}`)?.cities.push(city);
+    }
+  }
+
+  const result = [...countries.values()].sort(byVisitors);
+  for (const country of result) {
+    for (const region of country.regions) {
+      region.cities.sort(byVisitors);
+      // "Unknown" alone says nothing the row above it does not.
+      if (region.cities.length === 1 && region.cities[0]!.kind === "unknown") region.cities = [];
+    }
+    country.regions.sort(byVisitors);
+    const only = country.regions.length === 1 ? country.regions[0]! : null;
+    if (only && only.kind === "unknown" && only.cities.length === 0) country.regions = [];
+  }
+  return result;
+}
+
+/** A place as it arrives in a URL or a tool call, not yet checked. */
+export type PlaceInput = { country: string; region?: string; city?: string };
+
+export const PLACE_FORMAT =
+  'a two-letter country code such as "DE", optionally with a region code such as "DE-BE" ' +
+  "and a numeric city ID, both as listed by the geography report";
+
+export type PlaceResult =
+  | { ok: true; place: VisiblePlace }
+  /** `invalid`: not a place we know. `too_few`: a real place with too few visitors to report on. */
+  | { ok: false; reason: "invalid" | "too_few" };
+
+/**
+ * Checks a requested place before any report is narrowed to it. Countries are always
+ * allowed. A region or city must exist and must have at least `minVisitors` visitors
+ * in the range, the same rule the geography report uses to decide what to name.
+ */
+export async function resolvePlace(
+  sql: Sql,
+  project: VisibleProject,
+  range: Range,
+  input: PlaceInput,
+  minVisitors: number,
+): Promise<PlaceResult> {
+  const invalid = { ok: false, reason: "invalid" } as const;
+  const country = input.country.toUpperCase();
+  if (!/^[A-Z]{2}$/.test(country) || !isCountry(country)) return invalid;
+
+  let region: VisiblePlace["region"] = null;
+  if (input.region) {
+    const code = input.region.toUpperCase();
+    if (!/^[A-Z]{2}-[A-Z0-9]{1,3}$/.test(code) || !code.startsWith(`${country}-`)) return invalid;
+    const [row] = await sql<{ name: string }[]>`select name from regions where code = ${code}`;
+    if (!row) return invalid;
+    region = { code, name: row.name };
+  }
+
+  let city: VisiblePlace["city"] = null;
+  if (input.city) {
+    if (!/^[0-9]{1,9}$/.test(input.city)) return invalid;
+    const id = Number(input.city);
+    const [row] = await sql<{ name: string }[]>`
+      select name from cities
+      where id = ${id} and country = ${country}
+        and (${region?.code ?? null}::text is null or region = ${region?.code ?? null})`;
+    if (!row) return invalid;
+    city = { id, name: row.name };
+  }
+
+  const place = { country, countryName: countryName(country), region, city } as VisiblePlace;
+  if (region || city) {
+    const [row] = await sql<{ n: number }[]>`
+      select count(distinct visitor_id)::int as n from events
+      where project_id = ${project.id} and ts >= ${range.from} and ts < ${range.to}
+        and ${countable(sql)} ${inPlace(sql, place)}`;
+    if (row!.n < minVisitors) return { ok: false, reason: "too_few" };
+  }
+  return { ok: true, place };
 }
 
 export const RETENTION_WEEKS = 8;
@@ -273,10 +679,11 @@ export async function getRetention(
   const rows = await sql<{ week: string; k: number; n: number }[]>`
     with first_seen as (
       select visitor_id, date_trunc('week', min(ts), 'UTC') as cohort
-      from events where project_id = ${project.id} group by 1
+      from events where project_id = ${project.id} and ${countable(sql)} group by 1
     ), active as (
       select distinct visitor_id, date_trunc('week', ts, 'UTC') as week
-      from events where project_id = ${project.id} and ts >= ${firstCohort}
+      from events
+      where project_id = ${project.id} and ts >= ${firstCohort} and ${countable(sql)}
     )
     select to_char(f.cohort at time zone 'UTC', 'YYYY-MM-DD') as week,
            round(extract(epoch from a.week - f.cohort) / 604800)::int as k,
@@ -308,6 +715,7 @@ export async function getRetention(
 }
 
 export async function hasAnyEvents(sql: Sql, project: VisibleProject): Promise<boolean> {
-  const [row] = await sql`select 1 from events where project_id = ${project.id} limit 1`;
+  const [row] = await sql`
+    select 1 from events where project_id = ${project.id} and ${countable(sql)} limit 1`;
   return Boolean(row);
 }

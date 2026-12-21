@@ -1,6 +1,6 @@
 import ct from "countries-and-timezones";
 import type { Context } from "hono";
-import maxmind, { type CountryResponse, type Reader } from "maxmind";
+import maxmind, { type CityResponse, type Reader } from "maxmind";
 
 // --- client IP ------------------------------------------------------------------
 
@@ -18,11 +18,38 @@ export function clientIp(c: Context, trustedProxy: boolean): string {
   return env?.incoming?.socket?.remoteAddress ?? "unknown";
 }
 
-// --- country --------------------------------------------------------------------
+// --- place -----------------------------------------------------------------------
+
+export type Region = {
+  /** ISO 3166-2 code, for example "US-CA". */
+  code: string;
+  name: string;
+};
+
+export type City = {
+  /** GeoNames ID, which tells apart two cities with the same name. */
+  id: number;
+  name: string;
+  /**
+   * Where to draw the city on the map, rounded to one decimal place (about 11 km), so it
+   * says no more than the city's name does. Stored once per city, never per event.
+   */
+  lat: number | null;
+  lon: number | null;
+};
+
+export type Place = {
+  /** ISO 3166-1 alpha-2 country code, or null when nothing resolves. */
+  country: string | null;
+  region: Region | null;
+  city: City | null;
+};
+
+const NOWHERE: Place = { country: null, region: null, city: null };
 
 export interface Geo {
-  /** ISO 3166-1 alpha-2 country code, or null when neither input resolves. */
-  country(ip: string, timezone: string | undefined): string | null;
+  /** Country, region and city for an address; the timezone can supply a country only. */
+  locate(ip: string, timezone: string | undefined): Place;
 }
 
 export function countryFromTimezone(timezone: string | undefined): string | null {
@@ -30,36 +57,70 @@ export function countryFromTimezone(timezone: string | undefined): string | null
   return ct.getCountryForTimezone(timezone)?.id ?? null;
 }
 
-export function createGeo(lookupIp: (ip: string) => string | null): Geo {
+export function createGeo(lookupIp: (ip: string) => Partial<Place> | null): Geo {
   return {
-    country(ip, timezone) {
-      let fromIp: string | null = null;
+    locate(ip, timezone) {
+      let found: Partial<Place> | null = null;
       try {
-        fromIp = lookupIp(ip);
+        found = lookupIp(ip);
       } catch {
         // malformed address: fall through to the timezone
       }
-      return fromIp ?? countryFromTimezone(timezone);
+      if (found?.country) {
+        return { country: found.country, region: found.region ?? null, city: found.city ?? null };
+      }
+      return { ...NOWHERE, country: countryFromTimezone(timezone) };
     },
   };
 }
 
-/** Opens the GeoLite2 country database if configured; without it only timezones are used. */
+const round1 = (n: number | undefined) => (n === undefined ? null : Math.round(n * 10) / 10);
+
+/** Reduces a database record to the stored fields. Works for City and Country databases alike. */
+export function placeFromRecord(record: CityResponse | null): Partial<Place> | null {
+  const country = record?.country?.iso_code;
+  if (!country) return null;
+  const sub = record.subdivisions?.[0];
+  const city = record.city;
+  return {
+    country,
+    region: sub?.iso_code
+      ? { code: `${country}-${sub.iso_code}`, name: sub.names?.en ?? sub.iso_code }
+      : null,
+    city:
+      city?.geoname_id && city.names?.en
+        ? {
+            id: city.geoname_id,
+            name: city.names.en,
+            lat: round1(record.location?.latitude),
+            lon: round1(record.location?.longitude),
+          }
+        : null,
+  };
+}
+
+/**
+ * Opens the GeoLite2 database if configured. A City database yields regions and
+ * cities; a Country database yields countries only. Without one, only timezones are used.
+ */
 export async function openGeo(dbPath: string | undefined): Promise<Geo> {
   if (!dbPath) {
     console.warn("GEOIP_DB_PATH is not set: countries will come from browser timezones only.");
     return createGeo(() => null);
   }
-  let reader: Reader<CountryResponse>;
+  let reader: Reader<CityResponse>;
   try {
-    reader = await maxmind.open<CountryResponse>(dbPath);
+    reader = await maxmind.open<CityResponse>(dbPath);
   } catch (err) {
     console.warn(`Could not open GeoIP database at ${dbPath} (${err}). Using timezones only.`);
     return createGeo(() => null);
   }
-  return createGeo((ip) =>
-    maxmind.validate(ip) ? (reader.get(ip)?.country?.iso_code ?? null) : null,
-  );
+  if (!/city/i.test(reader.metadata.databaseType)) {
+    console.warn(
+      `${dbPath} is a ${reader.metadata.databaseType} database: regions and cities need GeoLite2 City.`,
+    );
+  }
+  return createGeo((ip) => (maxmind.validate(ip) ? placeFromRecord(reader.get(ip)) : null));
 }
 
 // --- user agent -----------------------------------------------------------------

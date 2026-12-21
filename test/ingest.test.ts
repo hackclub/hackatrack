@@ -3,11 +3,16 @@ import {
   countryFromTimezone,
   pageInfo,
   parseUserAgent,
+  placeFromRecord,
   referrerHost,
 } from "../src/ingest/derive.ts";
 import { MemoryRateLimiter } from "../src/ingest/ratelimit.ts";
-import { MAX_BODY_BYTES } from "../src/routes/ingest.ts";
-import { createProjectVia, makeApp, signIn, testConfig, useDb } from "./helpers.ts";
+import {
+  ENGAGEMENT_LAG_SECONDS,
+  MAX_BODY_BYTES,
+  MAX_ENGAGED_SECONDS,
+} from "../src/routes/ingest.ts";
+import { BERLIN, createProjectVia, makeApp, signIn, testConfig, useDb } from "./helpers.ts";
 
 const sql = useDb();
 
@@ -132,7 +137,57 @@ describe("derived location and device", () => {
   it("falls back to the timezone when the IP does not resolve", async () => {
     const t = await setup();
     await t.send({ timezone: "Europe/Madrid" }, { ip: "192.0.2.50" });
-    expect((await t.events())[0]!.country).toBe("ES");
+    // A timezone names a country at most: region and city stay unknown.
+    expect((await t.events())[0]).toMatchObject({ country: "ES", region: null, city_id: null });
+  });
+
+  it("stores the region and city an IP resolves to, with their names kept once", async () => {
+    const t = await setup();
+    await t.send({}, { ip: "203.0.113.20" });
+    await t.send({ visitor: "v2" }, { ip: "203.0.113.20" });
+    const events = await t.events();
+    expect(events).toHaveLength(2);
+    for (const e of events) {
+      expect(e).toMatchObject({ country: "DE", region: "DE-BE", city_id: BERLIN.id });
+    }
+    expect(await sql`select * from cities`).toEqual([
+      { id: BERLIN.id, name: "Berlin", country: "DE", region: "DE-BE", lat: 52.52, lon: 13.4 },
+    ]);
+    expect(await sql`select * from regions`).toEqual([{ code: "DE-BE", name: "Berlin" }]);
+    // Nothing finer than the city is kept: no address and no coordinates on the event.
+    const stored = JSON.stringify(events);
+    expect(stored).not.toContain("203.0.113.20");
+    expect(stored).not.toContain("52.52");
+    const columns = (
+      await sql`select column_name from information_schema.columns where table_name = 'events'`
+    ).map((r) => r.column_name);
+    expect(columns.some((c) => /lat|lon|coord/.test(c))).toBe(false);
+  });
+
+  it("stores a country alone when the IP resolves no further", async () => {
+    const t = await setup();
+    await t.send({}, { ip: "203.0.113.7" });
+    expect((await t.events())[0]).toMatchObject({ country: "DE", region: null, city_id: null });
+    expect(await sql`select * from cities`).toHaveLength(0);
+  });
+
+  it("reduces a database record to country, region and a rounded city position", () => {
+    const record = {
+      country: { iso_code: "US" },
+      subdivisions: [{ iso_code: "CA", names: { en: "California" } }],
+      city: { geoname_id: 5391959, names: { en: "San Francisco" } },
+      location: { latitude: 37.774929, longitude: -122.419416 },
+      postal: { code: "94103" },
+    } as unknown as Parameters<typeof placeFromRecord>[0];
+    expect(placeFromRecord(record)).toEqual({
+      country: "US",
+      region: { code: "US-CA", name: "California" },
+      city: { id: 5391959, name: "San Francisco", lat: 37.8, lon: -122.4 },
+    });
+    // What a Country database returns.
+    const countryOnly = { country: { iso_code: "FR" } } as Parameters<typeof placeFromRecord>[0];
+    expect(placeFromRecord(countryOnly)).toEqual({ country: "FR", region: null, city: null });
+    expect(placeFromRecord(null)).toBeNull();
   });
 
   it("stores an unknown country when neither resolves", async () => {
@@ -171,6 +226,56 @@ describe("derived location and device", () => {
     ).toMatchObject({ device: "Tablet", os: "Android" });
     expect(parseUserAgent(undefined)).toEqual({ device: null, browser: null, os: null });
     expect(parseUserAgent("curl/8.7.1")).toEqual({ device: null, browser: null, os: null });
+  });
+});
+
+describe("engagement time events", () => {
+  it("records the visible seconds without adding a page visit or custom event", async () => {
+    const t = await setup();
+    const res = await t.send({ type: "engagement", seconds: 45 });
+    expect(res.status).toBe(202);
+    expect(await t.events()).toMatchObject([
+      { type: "engagement", engaged_seconds: 45, name: null, visitor_id: "v1" },
+    ]);
+  });
+
+  it("counts at most 30 minutes from one event", async () => {
+    const t = await setup();
+    expect((await t.send({ type: "engagement", seconds: 3 * 3600 })).status).toBe(202);
+    expect((await t.events())[0]!.engaged_seconds).toBe(MAX_ENGAGED_SECONDS);
+    expect(MAX_ENGAGED_SECONDS).toBe(1800);
+  });
+
+  it("rejects zero, negative or missing seconds and stores nothing", async () => {
+    const t = await setup();
+    expect((await t.send({ type: "engagement", seconds: 0 })).status).toBe(400);
+    expect((await t.send({ type: "engagement", seconds: -5 })).status).toBe(400);
+    expect((await t.send({ type: "engagement" })).status).toBe(400);
+    expect(await t.events()).toHaveLength(0);
+  });
+
+  it("dates the event back to its page visit, by a day at most", async () => {
+    const t = await setup();
+    const before = Date.now();
+    await t.send({ type: "engagement", seconds: 20, elapsed: 3 * 3600 });
+    await t.send({ type: "engagement", seconds: 20, elapsed: 30 * 24 * 3600, visitor: "v2" });
+    const after = Date.now();
+    const [capped, threeHours] = (await t.events()).map((e) => (e.ts as Date).getTime());
+    // Two seconds after the page visit it belongs to, never before it.
+    const lag = ENGAGEMENT_LAG_SECONDS * 1000;
+    expect(threeHours).toBeGreaterThanOrEqual(before - 3 * 3600_000 + lag - 5);
+    expect(threeHours).toBeLessThanOrEqual(after - 3 * 3600_000 + lag);
+    expect(capped).toBeGreaterThanOrEqual(before - 24 * 3600_000 + lag - 5);
+    expect(capped).toBeLessThanOrEqual(after - 24 * 3600_000 + lag);
+  });
+
+  it("leaves other event types on the current time and without engaged seconds", async () => {
+    const t = await setup();
+    const before = Date.now();
+    await t.send({ elapsed: 3600, seconds: 30 });
+    const [e] = await t.events();
+    expect(e!.engaged_seconds).toBeNull();
+    expect((e!.ts as Date).getTime()).toBeGreaterThanOrEqual(before - 5);
   });
 });
 
